@@ -1,6 +1,6 @@
-# Order Lab
+# Ontology Lab
 
-**Ontology Lab 系列 · 第 1 个业务域：订单交付。**
+**第 1 个业务域：订单交付（order delivery）。**
 
 一套跑在本机的**本体平台最小实装**，用来验证一件事：AI 要改业务数据，到底靠什么拦得住。
 
