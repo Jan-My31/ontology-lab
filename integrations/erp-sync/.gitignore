@@ -1,0 +1,3 @@
+# 运行态：本地水位与每次报告不进仓库
+.sync-state.json
+reports/

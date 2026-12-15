@@ -15,7 +15,9 @@
     "lint": "objectstack lint",
     "i18n:check": "objectstack i18n check --strict",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "sync:orders": "node integrations/erp-sync/sync-orders.mjs",
+    "test:sync": "node --test integrations/erp-sync/sync-lib.test.mjs"
   },
   "dependencies": {
     "@objectstack/plugin-approvals": "19.0.0",

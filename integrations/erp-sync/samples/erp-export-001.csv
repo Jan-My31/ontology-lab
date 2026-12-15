@@ -1,0 +1,7 @@
+name,customer,product,quantity,risk,promised_date,updated_at
+SO-2026-101,Northwind Trading,工业阀门 A1,60,low,2027-01-05,2026-12-10T09:00:00Z
+SO-2026-102,Blue Harbor Manufacturing,控制模块 B2,300,medium,2027-04-15,2026-12-15T16:11:00Z
+SO-2026-002,Blue Harbor Manufacturing,控制模块 B2,600,medium,2027-02-20,2026-12-15T10:20:00Z
+SO-2026-001,Northwind Trading,工业阀门 A1,300,high,2026-12-29,2026-12-12T03:10:00Z
+SO-2026-003,Summit Analytics,工业阀门 A1,150,low,2026-12-30,2026-12-11T08:00:00Z
+SO-2026-004,Riverside Logistics,控制模块 B2,80,low,2027-02-10,2026-12-09T08:00:00Z
