@@ -24,6 +24,14 @@ const updateDeliveryDateAction: UI.Action = {
       required: true,
       placeholder: '写清客户或产能上的原因，这条会留在记录里',
     },
+    {
+      // The idempotency key: one unique value per intended change. A retry
+      // that reuses it is refused by the object, so a timeout cannot write twice.
+      field: 'last_request_key',
+      label: '请求编号',
+      required: true,
+      placeholder: '每次改期给一个唯一值，例如 REQ-20261215-001',
+    },
   ],
   // A closed order has nothing to move: the platform hides the action instead
   // of refusing it after the click, so an Agent never sees an action it cannot
@@ -46,6 +54,9 @@ const updateDeliveryDateAction: UI.Action = {
     paramHints: {
       promised_date: { description: '新的承诺交付日期，ISO 日期，不能早于今天' },
       change_reason: { description: '变更原因，写清客户侧或产能侧的依据' },
+      last_request_key: {
+        description: '这次改期的幂等键，每次调用给一个新的唯一值；重试时沿用原值会被拒绝',
+      },
     },
   },
   locations: ['record_page', 'record'],

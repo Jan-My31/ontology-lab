@@ -43,5 +43,10 @@ export const StarterMemberPermissionSet = definePermissionSet({
     order_lab_product: { allowRead: true, allowCreate: true, allowEdit: true },
     order_lab_production_plan: { allowRead: true, allowCreate: true, allowEdit: true },
     order_lab_production_line: { allowRead: true, allowCreate: true, allowEdit: true },
+    // The time-aware objects: reading them is what a member needs to answer
+    // "who held this job in March"; editing is how a leaving date gets fixed.
+    order_lab_person: { allowRead: true, allowCreate: true, allowEdit: true },
+    order_lab_org: { allowRead: true, allowCreate: true, allowEdit: true },
+    order_lab_appointment: { allowRead: true, allowCreate: true, allowEdit: true },
   },
 });

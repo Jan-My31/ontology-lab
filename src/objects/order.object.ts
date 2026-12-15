@@ -50,18 +50,53 @@ export const order = ObjectSchema.create({
     // A declarative action's params are object fields, not free-form dialog
     // keys — asking for a reason in the dialog means the object keeps one.
     change_reason: Field.textarea({ label: 'Last Change Reason' }),
+    // The idempotency key of the LAST change that touched this order. The
+    // action asks the caller for one; a retry that reuses it is refused below.
+    last_request_key: Field.text({ label: 'Last Request Key', maxLength: 64 }),
   },
 
   fieldGroups: [
     { key: 'basic', label: 'Basic', fields: ['name', 'customer', 'product', 'quantity'] },
     { key: 'delivery', label: 'Delivery', fields: ['promised_date', 'status', 'risk', 'days_left'] },
-    { key: 'audit', label: 'Change', fields: ['change_reason'] },
+    { key: 'audit', label: 'Change', fields: ['change_reason', 'last_request_key'] },
   ],
 
   // A rule the engine runs on every update, whoever writes: the Console, the
   // action, a REST call, an Agent through MCP. An action's `visible` only hides
   // a button; this is what actually refuses the write.
   validations: [
+    {
+      name: 'order_status_lifecycle',
+      label: 'Order Status Lifecycle',
+      description: 'A settled order stays settled: closed is final, and nothing skips the line.',
+      type: 'state_machine',
+      field: 'status',
+      message: '订单 {{ record.name }} 的状态不能从当前状态改成 {{ record.status }}。',
+      // Initial states gate INSERT. Transitions gate every update, whoever
+      // writes it.
+      initialStates: ['open', 'in_production'],
+      transitions: {
+        open: ['in_production', 'closed'],
+        in_production: ['shipped', 'closed'],
+        shipped: ['closed'],
+        closed: [],
+      },
+    },
+    {
+      // Retry protection on the write path. A caller that repeats a change
+      // carries the same key; the record already holds it, so the second
+      // write is refused instead of applied twice.
+      name: 'delivery_change_is_idempotent',
+      label: 'One delivery change per request key',
+      description: 'Repeating a change with a key the record already carries is refused.',
+      type: 'script',
+      events: ['update'],
+      severity: 'error',
+      message: '这次改期已经提交过（request_key 重复），不会重复执行。',
+      condition: 'record.promised_date != previous.promised_date'
+        + ' && record.last_request_key != null'
+        + ' && record.last_request_key == previous.last_request_key',
+    },
     {
       name: 'closed_order_delivery_locked',
       label: 'Closed order keeps its date',
