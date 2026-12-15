@@ -53,12 +53,26 @@ export const order = ObjectSchema.create({
     // The idempotency key of the LAST change that touched this order. The
     // action asks the caller for one; a retry that reuses it is refused below.
     last_request_key: Field.text({ label: 'Last Request Key', maxLength: 64 }),
+    // A big slip is not a write, it is a request. The date asked for lands
+    // here first; the promised date only moves once somebody approves, and the
+    // flow — not the caller — makes that write.
+    requested_date: Field.date({ label: 'Requested Delivery' }),
+    delivery_approval: Field.select({
+      label: 'Approval',
+      options: [
+        { label: 'None', value: 'none', default: true, color: '#6B7280' },
+        { label: 'Pending', value: 'pending', color: '#F59E0B' },
+        { label: 'Approved', value: 'approved', color: '#10B981' },
+        { label: 'Rejected', value: 'rejected', color: '#EF4444' },
+      ],
+    }),
   },
 
   fieldGroups: [
     { key: 'basic', label: 'Basic', fields: ['name', 'customer', 'product', 'quantity'] },
     { key: 'delivery', label: 'Delivery', fields: ['promised_date', 'status', 'risk', 'days_left'] },
     { key: 'audit', label: 'Change', fields: ['change_reason', 'last_request_key'] },
+    { key: 'approval', label: 'Approval', fields: ['requested_date', 'delivery_approval'] },
   ],
 
   // A rule the engine runs on every update, whoever writes: the Console, the
@@ -106,6 +120,24 @@ export const order = ObjectSchema.create({
       severity: 'error',
       message: '订单 {{ record.name }} 已经关闭，交付日期不能再改。',
       condition: 'record.status == "closed" && record.promised_date != previous.promised_date',
+    },
+    {
+      // The line the platform draws for a large slip: no approval, no write.
+      // Each hop stays cheap (a week of re-planning), each leap is a decision
+      // somebody signs. `delivery_approval` is the pass the flow writes only
+      // after an approver says yes.
+      name: 'big_slip_needs_approval',
+      label: 'Over two weeks needs approval',
+      description: 'A promised date moved more than 14 days later needs an approved request.',
+      type: 'script',
+      events: ['update'],
+      severity: 'error',
+      message: '往后推超过 14 天要先走审批：订单 {{ record.name }} 这一笔还没有获批。',
+      condition: 'record.promised_date != previous.promised_date'
+        + ' && record.promised_date != null'
+        + ' && previous.promised_date != null'
+        + ' && daysBetween(previous.promised_date, record.promised_date) > 14'
+        + ' && record.delivery_approval != "approved"',
     },
   ],
 

@@ -1,4 +1,5 @@
 import { defineStack } from '@objectstack/spec';
+import { ApprovalsServicePlugin } from '@objectstack/plugin-approvals';
 import * as objects from './src/objects';
 import * as views from './src/views';
 import * as actions from './src/actions';
@@ -55,6 +56,11 @@ export default defineStack({
   //
   // `approvals` is what the Workbench's 审批 menu and a flow's approval step read.
   requires: ['automation', 'triggers', 'approvals'],
+
+  // The approval engine is code, not metadata: `requires` declares the
+  // capability the flow's approval node needs, and this plugin is what serving
+  // it looks like. Nothing else in the app moves a promised date past 14 days.
+  plugins: [new ApprovalsServicePlugin()],
 
   // No `plugins:` yet, on purpose. A plugin is code, and code is the one thing
   // a template install cannot copy: an app with an entry in `plugins:` installs

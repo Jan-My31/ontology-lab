@@ -18,9 +18,10 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@objectstack/spec": "19.0.0",
+    "@objectstack/plugin-approvals": "19.0.0",
+    "@objectstack/plugin-hono-server": "19.0.0",
     "@objectstack/runtime": "19.0.0",
-    "@objectstack/plugin-hono-server": "19.0.0"
+    "@objectstack/spec": "19.0.0"
   },
   "devDependencies": {
     "@objectstack/cli": "19.0.0",

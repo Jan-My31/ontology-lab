@@ -8,6 +8,9 @@ importers:
 
   .:
     dependencies:
+      '@objectstack/plugin-approvals':
+        specifier: 19.0.0
+        version: 19.0.0
       '@objectstack/plugin-hono-server':
         specifier: 19.0.0
         version: 19.0.0

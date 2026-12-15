@@ -3,3 +3,4 @@
 // export of this file to the stack, so a flow exported here is part of it,
 // and a flow file this index does not export is never loaded.
 export {};
+export { default as deliveryExtensionApproval } from './delivery_extension_approval.flow';

@@ -4,3 +4,4 @@
 // and a action file this index does not export is never loaded.
 export {};
 export { default as updateDeliveryDate } from './update_delivery_date.action';
+export { default as requestDeliveryExtension } from './request_delivery_extension.action';
