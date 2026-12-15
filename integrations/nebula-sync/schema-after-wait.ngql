@@ -1,0 +1,4 @@
+USE ontology_demo;
+CREATE TAG IF NOT EXISTS person(name string);
+CREATE TAG IF NOT EXISTS org(name string);
+CREATE EDGE IF NOT EXISTS serves(duty string, valid_from date, valid_to date, source_doc string, doc_date date);

@@ -1,0 +1,2 @@
+-- 首次初始化：先执行本段（CREATE SPACE），等约 20 秒心跳，再执行 schema-after-wait.ngql。
+CREATE SPACE IF NOT EXISTS ontology_demo (partition_num=1, replica_factor=1, vid_type=FIXED_STRING(64));

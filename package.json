@@ -17,7 +17,9 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "sync:orders": "node integrations/erp-sync/sync-orders.mjs",
-    "test:sync": "node --test integrations/erp-sync/sync-lib.test.mjs"
+    "test:sync": "node --test integrations/erp-sync/sync-lib.test.mjs",
+    "sync:graph": "node integrations/nebula-sync/sync-graph.mjs",
+    "test:graph": "node --test integrations/nebula-sync/graph-lib.test.mjs"
   },
   "dependencies": {
     "@objectstack/plugin-approvals": "19.0.0",
