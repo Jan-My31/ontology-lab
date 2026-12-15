@@ -1,0 +1,6 @@
+{
+  "$schema": "https://schemas.objectstack.dev/template-manifest.json",
+  "namespace": "order_lab",
+  "displayName": "Order Lab",
+  "readmePath": "README.md"
+}
