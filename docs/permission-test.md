@@ -88,3 +88,36 @@ POST /api/v1/data/sys_user_permission_set
 - 只有一张矩阵，剩下七个对象还是只有默认集
 - 没有「临时授权、到期自动收回」的验证（字段 `valid_from` / `valid_until` 存在，没测）
 - 越权只验了 REST 一层，没验 MCP 与导入接口在矩阵下的表现
+
+## 6. 有效期授权与导入路径（2026-12-16 补测）
+
+授权行 `sys_user_permission_set.valid_until` 是运行时生效的，不只是台账字段。
+
+把 sales 的 `order_lab_delivery_owner` 授权 `valid_until` 改为 `2026-12-15T00:00:00Z`：
+
+```
+PATCH /api/v1/data/order_lab_order/{id}   → 403 PERMISSION_DENIED
+```
+
+改回 `null` 后同一请求恢复 200。临时授权到期自动失权，无需删行。
+
+导入路径同样过权限。sales 授权过期后调
+`POST /api/v1/data/order_lab_order/import`：
+
+```json
+{ "total": 1, "ok": 0, "created": 0,
+  "results": [{ "ok": false, "code": "PERMISSION_DENIED" }] }
+```
+
+注意批量导入的错误形态：HTTP 状态仍是 200，权限错误落在逐行 `results` 里，
+整批 `created=0`，没有绕过创建权限。验证用的探针单未产生；此前授权有效时
+导入成功的探针单已用管理员删除。
+
+## 7. 矩阵覆盖口径
+
+两个业务权限集都显式覆盖全部 10 个业务对象，且全部不带 `delete`：
+
+- `order_lab_member`（默认）：订单/产品/计划/产线只读；客户/联系人/文章、人员/组织/任职可建改。
+- `order_lab_delivery_owner`（岗位「交付负责人」）：订单/计划可建改，其余主数据只读。
+
+系统对象（`sys_*`）不进应用权限集，只走组织管理员/平台管理员。
