@@ -38,10 +38,10 @@ export const deliveryExtensionApprovalFlow = defineFlow({
       label: '交付负责人审批',
       position: { x: 0, y: 140 },
       config: {
-        // One named approver, not a role: the fake-environment has one account.
-        // A real deployment names a position and the directory resolves who
-        // holds it today.
-        approvers: [{ type: 'user', value: 'ZtVBchmnRrNXHpIZqJe1cMHa4d9QfeeA' }],
+        // The position, not the person: the directory resolves who holds
+        // "交付负责人" at the moment the node is entered, so a staff change
+        // needs no edit to this flow.
+        approvers: [{ type: 'position', value: 'order_lab_delivery_head' }],
         behavior: 'first_response',
         lockRecord: true,
         // The plugin writes this field on approve / reject, so a reader (and

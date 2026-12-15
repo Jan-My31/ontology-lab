@@ -39,10 +39,13 @@ export const StarterMemberPermissionSet = definePermissionSet({
     order_lab_company: { allowRead: true, allowCreate: true, allowEdit: true },
     order_lab_contact: { allowRead: true, allowCreate: true, allowEdit: true },
     order_lab_article: { allowRead: true, allowCreate: true, allowEdit: true },
-    order_lab_order: { allowRead: true, allowCreate: true, allowEdit: true },
-    order_lab_product: { allowRead: true, allowCreate: true, allowEdit: true },
-    order_lab_production_plan: { allowRead: true, allowCreate: true, allowEdit: true },
-    order_lab_production_line: { allowRead: true, allowCreate: true, allowEdit: true },
+    // Moving a commitment is not what every member may do. Reading is: the
+    // order list is the shared picture of what we promised. Editing needs the
+    // Delivery Owner set, granted to a person (see delivery.permission.ts).
+    order_lab_order: { allowRead: true, allowCreate: false, allowEdit: false },
+    order_lab_product: { allowRead: true, allowCreate: false, allowEdit: false },
+    order_lab_production_plan: { allowRead: true, allowCreate: false, allowEdit: false },
+    order_lab_production_line: { allowRead: true, allowCreate: false, allowEdit: false },
     // The time-aware objects: reading them is what a member needs to answer
     // "who held this job in March"; editing is how a leaving date gets fixed.
     order_lab_person: { allowRead: true, allowCreate: true, allowEdit: true },

@@ -104,6 +104,10 @@ describe('the starter: companies, contacts and help articles, with tasks and not
       productionPlan.name,
       product.name,
       productionLine.name,
+      // 时间建模这一轮加的三个对象：任职、人、机构，菜单顺序与 src/apps 一致
+      'order_lab_appointment',
+      'order_lab_person',
+      'order_lab_org',
       Company.name,
       Contact.name,
       Article.name,

@@ -39,9 +39,10 @@ http://localhost:3002/_console/
 | --- | --- | --- |
 | 订单交付 | Order / Company / Product / ProductionPlan / ProductionLine | 五对象四关系、`days_left` 公式字段、改期动作、关闭后锁日期 |
 | 组织与任职 | Person / Organization / Appointment | 任职带 `valid_from` / `valid_to`，按 as-of 日期查谁在任 |
-| 审批 | Order 上的 `requested_date` / `delivery_approval` + 一条流程 | 延期超 14 天必须申请，批准后流程写承诺日期 |
+| 审批 | Order 上的 `requested_date` / `delivery_approval` + 一条流程 | 延期超 14 天必须申请，批准后流程写承诺日期；审批人是岗位不是人 |
+| 授权 | `order_lab_delivery_owner` 权限集 + `order_lab_delivery_head` 岗位 | 默认集只读，改承诺要持岗；岗位同时充当审批人 |
 
-十个对象、六十个字段、两个动作、一条审批流程，手写八百多行。
+十个对象、六十个字段、两个动作、一条审批流程、三个权限集、一个岗位，手写八百多行。
 
 代码位置：
 
@@ -50,7 +51,7 @@ src/objects/      本体定义：字段、关系、公式、校验规则
 src/actions/      受控动作：参数、显示条件、确认文案、AI 暴露开关
 src/views/        列表视图
 src/apps/         导航菜单
-src/security/     权限集
+src/security/     权限集、岗位，谁可以改和谁可以批写在同一处
 src/data/         种子数据，装完就有东西可看
 ```
 
@@ -64,8 +65,8 @@ src/data/         种子数据，装完就有东西可看
 ## 已知缺口
 
 - 没有真实 ERP / MES 接入，全是种子数据
-- 审批只做了一级、单人，没有多级会签、超时升级和职位审批人
-- 对象权限是全员可读写，生产不能这么开
+- 审批只做了一级，没有多级会签与超时升级
+- 岗位任命是手工一行 `sys_user_position`，没接组织目录；授权矩阵只覆盖一个集，剩下七个对象仍只有默认集
 - 没有压测，没有 Schema 变更影响面分析
 
 ## 许可

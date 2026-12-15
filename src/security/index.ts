@@ -6,3 +6,4 @@
 // part of it, and a permission file this index does not export is never loaded.
 export { StarterMemberPermissionSet } from './member.permission.js';
 export { StarterStaffPermissionSet } from './permission-sets.js';
+export { DeliveryOwnerPermissionSet } from './delivery.permission.js';

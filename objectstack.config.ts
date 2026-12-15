@@ -9,6 +9,7 @@ import * as apps from './src/apps';
 import * as skills from './src/skills';
 import * as picklists from './src/picklists';
 import * as permissions from './src/security';
+import { deliveryHeadPosition } from './src/security/delivery_head.position.js';
 import * as datasets from './src/datasets';
 // Sample rows, knowledge sources and translations are not directories
 // `objectstack generate` writes into; their barrels are read the same way.
@@ -92,6 +93,11 @@ export default defineStack({
   skills: exportsOf(skills),
   picklists: exportsOf(picklists),
   permissions: exportsOf(permissions),
+  // Positions carry a permission set AND can be named as an approver, so this
+  // one declaration answers both "who may move a date" and "who signs it off".
+  positions: {
+    order_lab_delivery_head: deliveryHeadPosition,
+  },
   datasets: exportsOf(datasets),
 
   // Sample rows (src/data/): each boot inserts a row that is missing and
