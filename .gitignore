@@ -10,3 +10,4 @@ rust/*/target/
 rust/*/*.node
 rust/*/test-inputs.jsonl
 onto/target/
+onto/*.db

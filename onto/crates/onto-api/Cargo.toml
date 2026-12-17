@@ -1,0 +1,22 @@
+[package]
+name = "onto-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "本体服务 HTTP 接口：本体模型与版本差异、对象实例、关系遍历与来源血缘"
+
+[dependencies]
+onto-core = { path = "../onto-core" }
+onto-store = { path = "../onto-store" }
+axum.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

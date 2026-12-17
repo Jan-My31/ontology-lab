@@ -90,6 +90,8 @@ pub struct Provenance {
     /// 构建批次，用于回溯哪一次同步写进来的。
     #[serde(default)]
     pub batch_id: Option<String>,
+    /// 采集时间由存储在写入时打点；调用方不传也可以。
+    #[serde(default)]
     pub captured_at: String,
 }
 

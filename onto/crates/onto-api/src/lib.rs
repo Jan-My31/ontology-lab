@@ -1,0 +1,403 @@
+//! onto-api：本体服务的 HTTP 接口。
+//!
+//! 把 [`onto_store::Backend`] 的四组能力暴露成 REST：本体定义（保存 / 读取 / 版本差异）、
+//! 对象实例（增删改查与局部更新）、关系（添加 / 按 as-of 遍历）、来源血缘。
+//! 校验与唯一性都在 `onto-core` / `onto-store`，这一层只做路由、参数解包与错误码映射，
+//! 不复制任何业务规则。
+//!
+//! 统一错误外壳：`{"error":{"code":"...","message":"...","issues":[...]}}`。
+
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use onto_core::{Diff, Issue, Ontology, Severity, diff};
+use onto_store::{Backend, Direction, Neighbor, Provenance, Record, Relation, StoreError};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value, json};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// 共享存储句柄。关系型驱动（如 SQLite）不是 `Sync`，用 `Mutex` 串行化写入路径；
+/// 换 PostgreSQL / MySQL 后可以把锁收到事务里。
+pub type Shared<B> = Arc<Mutex<B>>;
+
+/// 路由表。`B` 是任意 [`Backend`] 实现，测试用内存 SQLite，生产换驱动即可。
+pub fn router<B>(store: Shared<B>) -> Router
+where
+    B: Backend + Send + 'static,
+{
+    Router::new()
+        .route("/health", get(health))
+        .route("/api/ontologies", get(list_ontologies))
+        .route("/api/ontologies/{id}", get(get_ontology).put(save_ontology))
+        .route("/api/ontologies/{id}/diff", post(diff_ontology))
+        .route(
+            "/api/ontologies/{id}/records",
+            get(list_records).post(insert_record),
+        )
+        .route(
+            "/api/ontologies/{id}/records/{rid}",
+            get(get_record).patch(update_record).delete(delete_record),
+        )
+        .route(
+            "/api/ontologies/{id}/records/{rid}/provenance",
+            get(get_provenance),
+        )
+        .route(
+            "/api/ontologies/{id}/records/{rid}/neighbors",
+            get(get_neighbors),
+        )
+        .route("/api/ontologies/{id}/relations", post(add_relation))
+        .fallback(route_not_found)
+        .with_state(store)
+}
+
+// ---------- 请求体 ----------
+
+#[derive(Debug, Deserialize)]
+pub struct InsertRecordBody {
+    pub object_type: String,
+    #[serde(default)]
+    pub data: Map<String, Value>,
+    #[serde(default)]
+    pub provenance: Vec<Provenance>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateRecordBody {
+    pub patch: Map<String, Value>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AddRelationBody {
+    pub relation_type: String,
+    pub source_id: String,
+    pub target_id: String,
+    #[serde(default)]
+    pub data: Map<String, Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ListQuery {
+    pub object_type: Option<String>,
+    pub limit: Option<u32>,
+    pub offset: Option<u32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct NeighborQuery {
+    pub relation_type: Option<String>,
+    pub direction: Option<String>,
+    pub as_of: Option<String>,
+}
+
+// ---------- 错误 ----------
+
+/// 统一的 HTTP 错误：状态码 + 稳定错误码 + 可读文案 + 可选校验问题清单。
+#[derive(Debug)]
+pub struct ApiError {
+    status: StatusCode,
+    code: String,
+    message: String,
+    issues: Vec<Issue>,
+}
+
+impl ApiError {
+    pub fn new(status: StatusCode, code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code: code.into(),
+            message: message.into(),
+            issues: Vec::new(),
+        }
+    }
+
+    /// 把存储层错误映射成 HTTP 语义：校验 422、非法输入 400、找不到 404、冲突 409、底层 500。
+    pub fn from_store(err: StoreError) -> Self {
+        match err {
+            StoreError::Issues(issues) => {
+                let text: Vec<String> = issues
+                    .iter()
+                    .filter(|i| i.severity == Severity::Error)
+                    .map(|i| format!("{}: {}", i.path, i.message))
+                    .collect();
+                let message = if text.is_empty() {
+                    "校验未通过".to_string()
+                } else {
+                    text.join("；")
+                };
+                Self {
+                    status: StatusCode::UNPROCESSABLE_ENTITY,
+                    code: "VALIDATION_FAILED".into(),
+                    message,
+                    issues,
+                }
+            }
+            StoreError::Invalid(m) => Self::new(StatusCode::BAD_REQUEST, "INVALID", m),
+            StoreError::NotFound(m) => Self::new(StatusCode::NOT_FOUND, "NOT_FOUND", m),
+            StoreError::Conflict { code, message } => {
+                Self::new(StatusCode::CONFLICT, code.to_uppercase(), message)
+            }
+            StoreError::Backend(m) => {
+                Self::new(StatusCode::INTERNAL_SERVER_ERROR, "BACKEND_ERROR", m)
+            }
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let mut error = json!({"code": self.code, "message": self.message});
+        if !self.issues.is_empty() {
+            error["issues"] = json!(self.issues);
+        }
+        (self.status, Json(json!({"error": error}))).into_response()
+    }
+}
+
+async fn route_not_found(uri: axum::http::Uri) -> ApiError {
+    ApiError::new(
+        StatusCode::NOT_FOUND,
+        "ROUTE_NOT_FOUND",
+        format!("没有这个接口：{uri}"),
+    )
+}
+
+// ---------- 解包助手 ----------
+
+fn body_json<T: DeserializeOwned>(body: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
+    body.map(|Json(v)| v)
+        .map_err(|rej| ApiError::new(StatusCode::BAD_REQUEST, "INVALID_JSON", rej.body_text()))
+}
+
+fn query_params<T: DeserializeOwned>(
+    query: Result<Query<T>, QueryRejection>,
+) -> Result<T, ApiError> {
+    query
+        .map(|Query(v)| v)
+        .map_err(|rej| ApiError::new(StatusCode::BAD_REQUEST, "INVALID_QUERY", rej.body_text()))
+}
+
+fn lock<'a, B>(state: &'a Shared<B>) -> Result<MutexGuard<'a, B>, ApiError> {
+    state.lock().map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "STORE_POISONED",
+            "存储锁已损坏",
+        )
+    })
+}
+
+// ---------- 健康检查 ----------
+
+async fn health() -> Json<Value> {
+    Json(json!({"status": "ok"}))
+}
+
+// ---------- 本体 ----------
+
+async fn list_ontologies<B: Backend + Send>(
+    State(state): State<Shared<B>>,
+) -> Result<Json<Value>, ApiError> {
+    let store = lock(&state)?;
+    let rows = store.list_ontologies().map_err(ApiError::from_store)?;
+    Ok(Json(json!({"total": rows.len(), "ontologies": rows})))
+}
+
+async fn get_ontology<B: Backend + Send>(
+    State(state): State<Shared<B>>,
+    Path(id): Path<String>,
+) -> Result<Json<Ontology>, ApiError> {
+    let store = lock(&state)?;
+    store
+        .get_ontology(&id)
+        .map(Json)
+        .map_err(ApiError::from_store)
+}
+
+async fn save_ontology<B: Backend + Send>(
+    State(state): State<Shared<B>>,
+    Path(id): Path<String>,
+    body: Result<Json<Ontology>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let mut onto = body_json(body)?;
+    if onto.id.is_empty() {
+        onto.id.clone_from(&id);
+    } else if onto.id != id {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "ONTOLOGY_ID_MISMATCH",
+            format!("路径 id 是 {id}，请求体 id 是 {}", onto.id),
+        ));
+    }
+    let store = lock(&state)?;
+    let warnings: Vec<Issue> = store
+        .save_ontology(&onto)
+        .map_err(ApiError::from_store)?
+        .into_iter()
+        .filter(|i| i.severity == Severity::Warning)
+        .collect();
+    Ok(Json(json!({"ontology": onto, "warnings": warnings})))
+}
+
+async fn diff_ontology<B: Backend + Send>(
+    State(state): State<Shared<B>>,
+    Path(id): Path<String>,
+    body: Result<Json<Ontology>, JsonRejection>,
+) -> Result<Json<Diff>, ApiError> {
+    let candidate = body_json(body)?;
+    let store = lock(&state)?;
+    let current = store.get_ontology(&id).map_err(ApiError::from_store)?;
+    Ok(Json(diff(&current, &candidate)))
+}
+
+// ---------- 实例 ----------
+
+async fn list_records<B: Backend + Send>(
+    State(state): State<Shared<B>>,
+    Path(id): Path<String>,
+    query: Result<Query<ListQuery>, QueryRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let q = query_params(query)?;
+    let limit = q.limit.unwrap_or(50).clamp(1, 500);
+    let offset = q.offset.unwrap_or(0);
+    let store = lock(&state)?;
+    // 本体不存在时给 404，而不是空列表
+    store.get_ontology(&id).map_err(ApiError::from_store)?;
+    let records = store
+        .list_records(&id, q.object_type.as_deref(), limit, offset)
+        .map_err(ApiError::from_store)?;
+    Ok(Json(json!({
+        "count": records.len(),
+        "limit": limit,
+        "offset": offset,
+        "records": records,
+    })))
+}
+
+async fn insert_record<B: Backend + Send>(
+    State(state): State<Shared<B>>,
+    Path(id): Path<String>,
+    body: Result<Json<InsertRecordBody>, JsonRejection>,
+) -> Result<(StatusCode, Json<Record>), ApiError> {
+    let body = body_json(body)?;
+    let store = lock(&state)?;
+    let record = store
+        .insert_record(&id, &body.object_type, &body.data, &body.provenance)
+        .map_err(ApiError::from_store)?;
+    Ok((StatusCode::CREATED, Json(record)))
+}
+
+async fn get_record<B: Backend + Send>(
+    State(state): State<Shared<B>>,
+    Path((id, rid)): Path<(String, String)>,
+) -> Result<Json<Record>, ApiError> {
+    let store = lock(&state)?;
+    store
+        .get_record(&id, &rid)
+        .map(Json)
+        .map_err(ApiError::from_store)
+}
+
+async fn update_record<B: Backend + Send>(
+    State(state): State<Shared<B>>,
+    Path((id, rid)): Path<(String, String)>,
+    body: Result<Json<UpdateRecordBody>, JsonRejection>,
+) -> Result<Json<Record>, ApiError> {
+    let body = body_json(body)?;
+    let store = lock(&state)?;
+    store
+        .update_record(&id, &rid, &body.patch)
+        .map(Json)
+        .map_err(ApiError::from_store)
+}
+
+async fn delete_record<B: Backend + Send>(
+    State(state): State<Shared<B>>,
+    Path((id, rid)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let store = lock(&state)?;
+    let deleted = store
+        .delete_record(&id, &rid)
+        .map_err(ApiError::from_store)?;
+    if deleted {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            format!("record {rid}"),
+        ))
+    }
+}
+
+async fn get_provenance<B: Backend + Send>(
+    State(state): State<Shared<B>>,
+    Path((id, rid)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let store = lock(&state)?;
+    // 先确认记录存在，避免给已删除记录返回空数组
+    store.get_record(&id, &rid).map_err(ApiError::from_store)?;
+    let rows: Vec<Provenance> = store.provenance(&rid).map_err(ApiError::from_store)?;
+    Ok(Json(
+        json!({"record_id": rid, "count": rows.len(), "provenance": rows}),
+    ))
+}
+
+// ---------- 关系 ----------
+
+async fn add_relation<B: Backend + Send>(
+    State(state): State<Shared<B>>,
+    Path(id): Path<String>,
+    body: Result<Json<AddRelationBody>, JsonRejection>,
+) -> Result<(StatusCode, Json<Relation>), ApiError> {
+    let body = body_json(body)?;
+    let store = lock(&state)?;
+    let relation = store
+        .add_relation(
+            &id,
+            &body.relation_type,
+            &body.source_id,
+            &body.target_id,
+            &body.data,
+        )
+        .map_err(ApiError::from_store)?;
+    Ok((StatusCode::CREATED, Json(relation)))
+}
+
+async fn get_neighbors<B: Backend + Send>(
+    State(state): State<Shared<B>>,
+    Path((id, rid)): Path<(String, String)>,
+    query: Result<Query<NeighborQuery>, QueryRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let q = query_params(query)?;
+    let direction = match q.direction.as_deref().unwrap_or("both") {
+        "out" => Direction::Out,
+        "in" => Direction::In,
+        "both" => Direction::Both,
+        other => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "INVALID_DIRECTION",
+                format!("direction 只能是 out / in / both，收到 {other}"),
+            ));
+        }
+    };
+    let store = lock(&state)?;
+    store.get_record(&id, &rid).map_err(ApiError::from_store)?;
+    let neighbors: Vec<Neighbor> = store
+        .neighbors(
+            &id,
+            &rid,
+            q.relation_type.as_deref(),
+            direction,
+            q.as_of.as_deref(),
+        )
+        .map_err(ApiError::from_store)?;
+    Ok(Json(
+        json!({"count": neighbors.len(), "neighbors": neighbors}),
+    ))
+}
