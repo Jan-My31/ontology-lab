@@ -17,7 +17,9 @@ pub use model::{
     Cardinality, Constraint, ConstraintKind, DataType, EnumDef, EnumValue, ObjectType, Ontology,
     Property, RelationType, Term,
 };
-pub use validate::{Issue, Severity, validate, validate_record};
+pub use validate::{
+    Issue, Severity, check_properties, validate, validate_record, validate_relation_record,
+};
 pub use version::{Change, ChangeKind, Diff, diff};
 
 #[cfg(test)]

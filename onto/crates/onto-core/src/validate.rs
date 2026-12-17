@@ -302,20 +302,64 @@ pub fn validate_record(
     object_type_id: &str,
     record: &serde_json::Map<String, Value>,
 ) -> Vec<Issue> {
-    let mut issues = Vec::new();
     let Some(ot) = onto.object_type(object_type_id) else {
-        issues.push(Issue::error(
+        return vec![Issue::error(
             "unknown_object_type",
             format!("object_type:{object_type_id}"),
             "对象类型不存在",
-        ));
-        return issues;
+        )];
     };
     let props = onto.effective_properties(object_type_id);
+    let mut issues = check_properties(onto, &props, record, &format!("record:{object_type_id}"));
+
+    for c in &ot.constraints {
+        if c.kind == ConstraintKind::Required
+            && let Some(prop) = c.property.as_deref()
+            && record.get(prop).is_none_or(|v| v.is_null())
+        {
+            issues.push(Issue::error(
+                "constraint_violated",
+                format!("record:{object_type_id}.constraint:{}", c.name),
+                c.message.clone(),
+            ));
+        }
+    }
+    issues
+}
+
+/// 一条关系记录对关系属性的字段级校验（关系没有约束与继承）。
+pub fn validate_relation_record(
+    onto: &Ontology,
+    relation_type_id: &str,
+    record: &serde_json::Map<String, Value>,
+) -> Vec<Issue> {
+    let Some(rt) = onto.relation_type(relation_type_id) else {
+        return vec![Issue::error(
+            "unknown_relation_type",
+            format!("relation_type:{relation_type_id}"),
+            "关系类型不存在",
+        )];
+    };
+    check_properties(
+        onto,
+        &rt.properties,
+        record,
+        &format!("relation:{relation_type_id}"),
+    )
+}
+
+/// 属性集合 × 一条记录：必填、类型、枚举取值，未定义字段给警告。
+pub fn check_properties(
+    onto: &Ontology,
+    props: &[crate::model::Property],
+    record: &serde_json::Map<String, Value>,
+    prefix: &str,
+) -> Vec<Issue> {
+    let mut issues = Vec::new();
     let known: BTreeSet<&str> = props.iter().map(|p| p.name.as_str()).collect();
 
-    for p in &props {
-        let path = format!("record:{object_type_id}.{}", p.name);
+    for p in props {
+        let path = format!("{prefix}.{}", p.name);
         let value = record.get(&p.name);
         let empty = value.is_none()
             || matches!(value, Some(Value::Null))
@@ -331,8 +375,13 @@ pub fn validate_record(
         if empty {
             continue;
         }
-        let value = value.unwrap();
-        if let Some(issue) = type_issue(onto, p.data_type, p.enum_ref.as_deref(), value, &path) {
+        if let Some(issue) = type_issue(
+            onto,
+            p.data_type,
+            p.enum_ref.as_deref(),
+            value.unwrap(),
+            &path,
+        ) {
             issues.push(issue);
         }
     }
@@ -341,25 +390,11 @@ pub fn validate_record(
         if !known.contains(key.as_str()) {
             issues.push(Issue::warning(
                 "unknown_property",
-                format!("record:{object_type_id}.{key}"),
-                format!("{key} 不在该对象类型的定义里"),
+                format!("{prefix}.{key}"),
+                format!("{key} 不在定义里"),
             ));
         }
     }
-
-    for c in &ot.constraints {
-        if c.kind == ConstraintKind::Required
-            && let Some(prop) = c.property.as_deref()
-            && record.get(prop).is_none_or(|v| v.is_null())
-        {
-            issues.push(Issue::error(
-                "constraint_violated",
-                format!("record:{object_type_id}.constraint:{}", c.name),
-                c.message.clone(),
-            ));
-        }
-    }
-
     issues
 }
 

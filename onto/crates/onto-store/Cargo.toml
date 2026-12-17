@@ -1,0 +1,26 @@
+[package]
+name = "onto-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "本体存储：可插拔后端（SQLite / PostgreSQL / MySQL / NebulaGraph）上的本体定义、对象实例、关系与来源血缘"
+
+[features]
+default = ["sqlite"]
+sqlite = ["dep:rusqlite"]
+postgres = ["dep:postgres"]
+mysql = ["dep:mysql"]
+nebula = ["dep:ureq"]
+
+[dependencies]
+onto-core = { path = "../onto-core" }
+serde.workspace = true
+serde_json.workspace = true
+rusqlite = { workspace = true, optional = true }
+postgres = { version = "0.19", optional = true }
+mysql = { version = "26", optional = true }
+ureq = { version = "3", features = ["json"], optional = true }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
