@@ -172,7 +172,11 @@ impl SqlDriver for MySql {
             .map_err(|e| StoreError::Backend(e.to_string()))?;
         Ok(rows
             .iter()
-            .map(|row| row.iter().map(cell).collect())
+            .map(|row| {
+                (0..row.len())
+                    .map(|i| row.as_ref(i).and_then(cell))
+                    .collect()
+            })
             .collect())
     }
 }

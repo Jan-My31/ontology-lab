@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b2545"/>
+      <stop offset="0.5" stop-color="#124e78"/>
+      <stop offset="1" stop-color="#1c8f9c"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#7fd8ff"/>
+      <stop offset="1" stop-color="#7ff0d0"/>
+    </linearGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#ffffff" stroke-opacity="0.06" stroke-width="1"/>
+    </pattern>
+  </defs>
+  <rect width="1200" height="320" rx="24" fill="url(#bg)"/>
+  <rect width="1200" height="320" rx="24" fill="url(#grid)"/>
+  <!-- 本体图装饰 -->
+  <g transform="translate(905 70)" opacity="0.95">
+    <g stroke="#7fd8ff" stroke-opacity="0.5" stroke-width="2.5">
+      <line x1="95" y1="90" x2="32" y2="32"/>
+      <line x1="95" y1="90" x2="160" y2="30"/>
+      <line x1="95" y1="90" x2="30" y2="150"/>
+      <line x1="95" y1="90" x2="162" y2="148"/>
+      <line x1="32" y1="32" x2="160" y2="30"/>
+    </g>
+    <g fill="#7fd8ff">
+      <circle cx="95" cy="90" r="17" fill="#e9fbff"/>
+      <circle cx="32" cy="32" r="10"/>
+      <circle cx="160" cy="30" r="10"/>
+      <circle cx="30" cy="150" r="10"/>
+      <circle cx="162" cy="148" r="10"/>
+    </g>
+  </g>
+  <text x="70" y="118" font-family="'PingFang SC','Microsoft YaHei','Helvetica Neue',Arial,sans-serif" font-size="64" font-weight="700" fill="#ffffff" letter-spacing="1">Ontology Lab</text>
+  <text x="72" y="164" font-family="'PingFang SC','Microsoft YaHei','Helvetica Neue',Arial,sans-serif" font-size="24" fill="#cfe9ff" letter-spacing="0.5">本机本体平台实验台 · Rust 复刻 qOntology · React 交付工作台</text>
+  <rect x="72" y="196" width="150" height="36" rx="18" fill="url(#accent)" opacity="0.95"/>
+  <text x="147" y="220" text-anchor="middle" font-family="'PingFang SC','Microsoft YaHei',Arial,sans-serif" font-size="17" font-weight="600" fill="#0b2545">Rust 核心</text>
+  <rect x="236" y="196" width="150" height="36" rx="18" fill="#ffffff" fill-opacity="0.12" stroke="#7fd8ff" stroke-opacity="0.5"/>
+  <text x="311" y="220" text-anchor="middle" font-family="'PingFang SC','Microsoft YaHei',Arial,sans-serif" font-size="17" fill="#e9fbff">可插拔存储</text>
+  <rect x="400" y="196" width="150" height="36" rx="18" fill="#ffffff" fill-opacity="0.12" stroke="#7fd8ff" stroke-opacity="0.5"/>
+  <text x="475" y="220" text-anchor="middle" font-family="'PingFang SC','Microsoft YaHei',Arial,sans-serif" font-size="17" fill="#e9fbff">React 前端</text>
+  <rect x="564" y="196" width="170" height="36" rx="18" fill="#ffffff" fill-opacity="0.12" stroke="#7fd8ff" stroke-opacity="0.5"/>
+  <text x="649" y="220" text-anchor="middle" font-family="'PingFang SC','Microsoft YaHei',Arial,sans-serif" font-size="17" fill="#e9fbff">动作账本与幂等</text>
+  <text x="72" y="278" font-family="'PingFang SC','Microsoft YaHei',Arial,sans-serif" font-size="15" fill="#9fc6e6">SQLite / PostgreSQL / MySQL / NebulaGraph · ObjectStack 19 · rust-anything</text>
+</svg>

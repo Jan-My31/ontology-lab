@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 760" width="1200" height="760" font-family="'PingFang SC','Microsoft YaHei','Helvetica Neue',Arial,sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#5b7c99"/>
+    </marker>
+    <style>
+      .band { fill: #f4f8fb; stroke: #d8e5ef; stroke-width: 1.5; rx: 16; }
+      .band-label { fill: #5b7c99; font-size: 14px; font-weight: 600; letter-spacing: 1px; }
+      .box { fill: #ffffff; stroke: #b9d2e3; stroke-width: 1.5; rx: 12; }
+      .box-core { fill: #eaf6fb; stroke: #1f8fc0; stroke-width: 1.8; rx: 12; }
+      .box-plan { fill: #fbfbfc; stroke: #b9d2e3; stroke-width: 1.5; stroke-dasharray: 6 5; rx: 12; }
+      .t { fill: #12324a; font-size: 17px; font-weight: 600; }
+      .s { fill: #4d6b82; font-size: 13.5px; }
+      .chip { fill: #ffffff; stroke: #1f8fc0; stroke-width: 1.3; rx: 14; }
+      .chip-t { fill: #0f4c81; font-size: 13.5px; font-weight: 600; }
+      .note { fill: #5b7c99; font-size: 13px; }
+      .title { fill: #0f4c81; font-size: 22px; font-weight: 700; }
+    </style>
+  </defs>
+
+  <rect width="1200" height="760" fill="#ffffff"/>
+  <text x="40" y="42" class="title">Ontology Lab 功能架构</text>
+
+  <!-- 应用层 -->
+  <rect class="band" x="30" y="64" width="1140" height="108"/>
+  <text x="52" y="88" class="band-label">应用层</text>
+  <rect class="box-core" x="52" y="96" width="320" height="62"/>
+  <text x="72" y="120" class="t">React 交付工作台</text>
+  <text x="72" y="142" class="s">订单列表 · 详情三动作卡 · 执行回执 · 延期审批</text>
+  <rect class="box" x="392" y="96" width="300" height="62"/>
+  <text x="412" y="120" class="t">ObjectStack 控制台</text>
+  <text x="412" y="142" class="s">对象 / 字段 / 动作 / 审批流程配置</text>
+  <rect class="box-plan" x="712" y="96" width="436" height="62"/>
+  <text x="732" y="120" class="t">智能体与 MCP（规划）</text>
+  <text x="732" y="142" class="s">建模 MCP · 业务本体 MCP · 受控动作调用</text>
+
+  <!-- 接入层 -->
+  <rect class="band" x="30" y="188" width="1140" height="100"/>
+  <text x="52" y="212" class="band-label">接入层</text>
+  <rect class="box-plan" x="52" y="220" width="320" height="54"/>
+  <text x="72" y="243" class="t">onto-api（规划）</text>
+  <text x="72" y="263" class="s">axum REST：本体 · 实例 · 关系 · 血缘</text>
+  <rect class="box" x="392" y="220" width="300" height="54"/>
+  <text x="412" y="243" class="t">ObjectStack REST /api/v1</text>
+  <text x="412" y="263" class="s">/data · /actions · /approvals · 会话 cookie</text>
+  <rect class="box" x="712" y="220" width="436" height="54"/>
+  <text x="732" y="243" class="t">集成脚本</text>
+  <text x="732" y="263" class="s">ERP CSV 同步 · Nebula nGQL 同步 · rust-anything 桥接模块</text>
+
+  <line x1="212" y1="172" x2="212" y2="216" stroke="#5b7c99" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="542" y1="172" x2="542" y2="216" stroke="#5b7c99" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <!-- 核心层 -->
+  <rect class="band" x="30" y="308" width="1140" height="132"/>
+  <text x="52" y="332" class="band-label">本体与执行核心</text>
+  <rect class="box-core" x="52" y="340" width="320" height="86"/>
+  <text x="72" y="362" class="t">onto-core（Rust）</text>
+  <text x="72" y="383" class="s">model：对象类型 · 属性 · 关系 · 约束 · 枚举</text>
+  <text x="72" y="402" class="s">validate：结构校验 + 实例字段校验</text>
+  <text x="72" y="421" class="s">version：差异 · 破坏性 · 影响面</text>
+  <rect class="box" x="392" y="340" width="300" height="86"/>
+  <text x="412" y="364" class="t">动作与审批</text>
+  <text x="412" y="386" class="s">幂等请求编号 · 失败留痕 · 补偿撤销</text>
+  <text x="412" y="406" class="s">超 14 天延期走审批 · 审批期间锁记录</text>
+  <rect class="box" x="712" y="340" width="436" height="86"/>
+  <text x="732" y="364" class="t">rust/build-ngl-rs</text>
+  <text x="732" y="386" class="s">rust-anything 移植的 buildNgl（napi-rs）</text>
+  <text x="732" y="406" class="s">36/36 录制用例一致 · gate 通过 · 跨桥成本高于收益，默认未启用</text>
+
+  <line x1="212" y1="276" x2="212" y2="336" stroke="#5b7c99" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="542" y1="276" x2="542" y2="336" stroke="#5b7c99" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <!-- 存储与集成层 -->
+  <rect class="band" x="30" y="460" width="1140" height="212"/>
+  <text x="52" y="484" class="band-label">存储与集成</text>
+  <rect class="box-core" x="52" y="492" width="520" height="160"/>
+  <text x="72" y="516" class="t">onto-store · Backend trait</text>
+  <text x="72" y="538" class="s">本体定义 · 对象实例 · 关系（as-of 时间窗）· 来源血缘</text>
+  <text x="72" y="558" class="s">唯一性跨记录校验 · 关系两端类型校验 · 字段级校验复用 onto-core</text>
+  <rect class="chip" x="72" y="576" width="108" height="38"/>
+  <text x="126" y="601" text-anchor="middle" class="chip-t">SQLite</text>
+  <rect class="chip" x="192" y="576" width="122" height="38"/>
+  <text x="253" y="601" text-anchor="middle" class="chip-t">PostgreSQL</text>
+  <rect class="chip" x="326" y="576" width="102" height="38"/>
+  <text x="377" y="601" text-anchor="middle" class="chip-t">MySQL</text>
+  <rect class="chip" x="440" y="576" width="116" height="38"/>
+  <text x="498" y="601" text-anchor="middle" class="chip-t">NebulaGraph</text>
+  <text x="72" y="642" class="note">关系型共用一份 SQL 逻辑，方言只管占位符 / upsert / JSON 取值</text>
+
+  <rect class="box" x="592" y="492" width="556" height="160"/>
+  <text x="612" y="516" class="t">同步与账本</text>
+  <text x="612" y="540" class="s">erp-sync：CSV 订单 → 业务主键 → 逐行校验与报告</text>
+  <text x="612" y="562" class="s">nebula-sync：人员 / 机构 / 任职 → 稳定 VID · 边 rank · 删边水位</text>
+  <text x="612" y="584" class="s">action_receipt：请求编号唯一 · running / succeeded / failed / compensated</text>
+  <text x="612" y="606" class="s">approvals：延期申请只写申请日，批准后流程写承诺日</text>
+  <text x="612" y="630" class="note">SQLite 实测 11 例；PostgreSQL / MySQL / NebulaGraph 编译通过，未连库实测</text>
+
+  <line x1="212" y1="426" x2="212" y2="488" stroke="#5b7c99" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="542" y1="426" x2="542" y2="488" stroke="#5b7c99" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <text x="40" y="708" class="note">关键约束：显示条件只挡界面，对象校验才挡得住写入；动作带确认标记会让 Agent 拿到 428；大跨度延期只能走审批；改期带唯一请求编号，重放返回首次回执；补偿校验冲突并按倒序回滚。</text>
+  <text x="40" y="732" class="note">实测记录见 运行记录.md（第 1–17 章），原始请求响应见 evidence/。</text>
+</svg>

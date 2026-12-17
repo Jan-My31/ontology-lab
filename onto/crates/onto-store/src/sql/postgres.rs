@@ -86,6 +86,7 @@ CREATE INDEX IF NOT EXISTS provenance_by_record ON provenance(record_id);
     }
 }
 
+#[derive(Debug)]
 enum PgParam<'a> {
     Text(&'a str),
     Int(i64),
@@ -103,6 +104,14 @@ impl ToSql for PgParam<'_> {
             Self::Int(i) => i.to_sql(ty, out),
             Self::Null => Ok(IsNull::Yes),
         }
+    }
+
+    fn to_sql_checked(
+        &self,
+        ty: &Type,
+        out: &mut postgres::types::private::BytesMut,
+    ) -> std::result::Result<IsNull, Box<dyn Error + Sync + Send>> {
+        self.to_sql(ty, out)
     }
 
     fn accepts(_ty: &Type) -> bool {
