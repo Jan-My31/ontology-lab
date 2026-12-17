@@ -10,7 +10,7 @@
 | 治理：版本与变更影响 | `onto-core::version` | 已实现：差异、破坏性判定、影响面 |
 | 对象与知识服务（实例、关系、as-of 遍历、血缘、REST） | `onto-store` + `onto-api` | 已实现：Backend trait + SQLite 实测 11 例，PostgreSQL / MySQL / NebulaGraph 编译通过；REST 11 接口测试 + 真实请求实测 |
 | 数据集成与知识构建（数据源、映射、抽取、实体对齐、血缘） | `onto-ingest` | 未开始（关系与来源写入已由 `onto-store` 提供） |
-| 业务逻辑与执行（动作表达式、幂等执行账本、审批、补偿） | `onto-exec` + `onto-api` | 阶段一已实现：动作定义/条件与赋值表达式、幂等回执、审批锁与批准写回、原路补偿；15 单测 + 5 HTTP 测试 + 35 步真实请求实测；函数库/批量执行/执行中心未做 |
+| 业务逻辑与执行（函数库、动作表达式、幂等执行账本、审批、补偿、批量执行） | `onto-exec` + `onto-api` | 阶段一/二已实现：函数库、动作定义/条件与赋值表达式、幂等回执、审批锁与批准写回、原路补偿、批量执行；20 单测 + 7 HTTP 测试 + 35+31 步真实请求实测；执行中心页面/外部调用/补偿重试队列未做 |
 | 治理与平台管理（组织、角色、权限、审计） | `onto-auth` | 未开始（`onto-api` 目前无鉴权） |
 | 本体应用（问答、看板、场景推演） | 前端 + `onto-api` | 未开始（`onto-api` 已就绪，React 工作台尚未切换） |
 
@@ -50,7 +50,7 @@ onto/
 
 ```bash
 cd onto
-cargo test --workspace                                   # core 16 + 文档 1、store 11、exec 15、api 11
+cargo test --workspace                                   # core 18 + 文档 1、store 11、exec 20、api 13
 cargo clippy --workspace --all-targets
 cargo run -p onto-api                                    # 默认 127.0.0.1:8787，ONTO_DB=onto.db，ONTO_LEDGER=onto-exec.db
 ```
@@ -66,14 +66,16 @@ cargo run -p onto-api                                    # 默认 127.0.0.1:8787
 - 失败留痕：赋值失败与存储校验/冲突失败都先落 `failed` 回执，再原样返回错误
 - 审批：命中策略生成待审批单并锁记录（`PATCH`/`DELETE`/其他动作都 409 `RECORD_LOCKED`），批准由审批人代写并补回执，驳回释放锁
 - 补偿：按请求编号恢复改前值；当前值与回执写入值不一致 409 `COMPENSATION_CONFLICT`；重复补偿幂等；已补偿键不可重放
+- 函数库：本体 `functions` 里定义可复用表达式函数（参数 + 函数体），动作条件/赋值/审批触发按 `name(args...)` 调用；函数体只读自己的参数与 `today`；保存时静态校验作用域、未定义函数、实参个数与调用环（`recursive_function`），版本差异把函数变更波及到调用它的动作所在对象类型
+- 批量执行：`POST /api/ontologies/{id}/actions/{aid}/execute-batch`（`Executor::execute_batch`），同一动作处理多条记录（最多 100 条、批内请求编号不可重复）；信封校验整批拒绝，通过后逐条独立执行（各自幂等/审批/回执），部分失败在 `results` 里逐条可观测，不保证跨条原子性
 
 ```bash
 cd onto
-cargo test --workspace        # core 16、store 11、exec 15、api 11、文档 1
+cargo test --workspace        # core 18、store 11、exec 20、api 13、文档 1
 ONTO_DB=onto.db ONTO_LEDGER=onto-exec.db cargo run -p onto-api
 ```
 
-接口清单、错误码与 35 步实测见 [`../docs/onto-exec.md`](../docs/onto-exec.md)，证据在 `../../evidence/onto-exec-flow.json` 与 `onto-exec-restart.json`。
+接口清单、错误码与 35 步（阶段一）+ 31 步（阶段二）实测见 [`../docs/onto-exec.md`](../docs/onto-exec.md)，证据在 `../../evidence/onto-exec-flow.json`、`onto-exec-restart.json` 与 `onto-exec-stage2-flow.json`、`onto-exec-stage2-restart.json`。
 
 ## 与 rust-anything 的分工
 

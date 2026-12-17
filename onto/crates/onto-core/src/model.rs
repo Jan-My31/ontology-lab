@@ -25,6 +25,9 @@ pub struct Ontology {
     /// 业务动作：挂在对象类型上的可执行能力（参数、条件、赋值、AI 治理、审批策略）。
     #[serde(default)]
     pub actions: Vec<ActionDef>,
+    /// 可复用函数：动作表达式里按 `name(args...)` 调用，函数体只读自己的参数与内置函数。
+    #[serde(default)]
+    pub functions: Vec<FunctionDef>,
 }
 
 /// 对象类型：一类业务事物的含义与结构。
@@ -193,6 +196,27 @@ pub struct ActionDef {
     pub approval: Option<ApprovalPolicy>,
 }
 
+/// 可复用函数定义。
+///
+/// 在动作的条件、赋值、审批触发表达式里按 `name(arg1, arg2, ...)` 调用；
+/// 函数体只能读自己的参数（`params.<参数名>`）、`today`、内置函数与其他函数，
+/// 不直接读记录——需要记录字段时由调用方显式传参。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FunctionDef {
+    pub id: String,
+    /// 表达式里的调用名，必须是合法标识符且不能与内置名冲突。
+    pub name: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    /// 参数定义（与属性同一套类型/必填/枚举/引用定义）。
+    #[serde(default)]
+    pub params: Vec<Property>,
+    /// 函数体表达式。
+    pub expression: String,
+}
+
 /// 一个字段赋值：执行时对 `expression` 求值后写入 `property`。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FieldAssignment {
@@ -224,6 +248,15 @@ pub struct ApprovalPolicy {
 impl Ontology {
     pub fn action(&self, id: &str) -> Option<&ActionDef> {
         self.actions.iter().find(|a| a.id == id)
+    }
+
+    pub fn function(&self, id: &str) -> Option<&FunctionDef> {
+        self.functions.iter().find(|f| f.id == id)
+    }
+
+    /// 按表达式里的调用名查函数。
+    pub fn function_by_name(&self, name: &str) -> Option<&FunctionDef> {
+        self.functions.iter().find(|f| f.name == name)
     }
 
     pub fn object_type(&self, id: &str) -> Option<&ObjectType> {

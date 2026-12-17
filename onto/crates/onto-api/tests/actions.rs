@@ -59,6 +59,18 @@ fn ontology() -> Value {
                 {"name": "note", "data_type": "text"}
             ]
         }],
+        "functions": [
+            {
+                "id": "fn_is_big_shift",
+                "name": "isBigShift",
+                "label": "是否大跨度延期",
+                "params": [
+                    {"name": "from_date", "data_type": "date"},
+                    {"name": "to_date", "data_type": "date"}
+                ],
+                "expression": "daysBetween(params.from_date, params.to_date) > 14"
+            }
+        ],
         "actions": [
             {
                 "id": "change_date",
@@ -92,7 +104,7 @@ fn ontology() -> Value {
                     {"property": "change_reason", "expression": "params.reason"}
                 ],
                 "approval": {
-                    "when": "daysBetween(record.promised_date, params.new_date) > 14",
+                    "when": "isBigShift(record.promised_date, params.new_date)",
                     "approvers": ["delivery_head"]
                 }
             }
@@ -594,4 +606,221 @@ async fn compensate_restores_record_and_guards_conflict() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(body["error"]["code"], "RECEIPT_NOT_FOUND");
+}
+
+const BATCH_CHANGE: &str = "/api/ontologies/onto_order/actions/change_date/execute-batch";
+const BATCH_EXTEND: &str = "/api/ontologies/onto_order/actions/request_extension/execute-batch";
+
+#[tokio::test]
+async fn save_rejects_bad_function_library() {
+    let app = app();
+
+    let mut bad = ontology();
+    bad["functions"][0]["expression"] = json!("daysBetween(");
+    let (status, body) = send(&app, Method::PUT, "/api/ontologies/onto_order", Some(bad)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        body["error"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["code"] == "invalid_function_expression")
+    );
+
+    let mut bad = ontology();
+    bad["functions"][0]["name"] = json!("daysBetween");
+    let (status, body) = send(&app, Method::PUT, "/api/ontologies/onto_order", Some(bad)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        body["error"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["code"] == "invalid_function_name")
+    );
+
+    let mut bad = ontology();
+    bad["functions"][0]["expression"] = json!("record.status == \"open\"");
+    let (status, body) = send(&app, Method::PUT, "/api/ontologies/onto_order", Some(bad)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        body["error"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["code"] == "invalid_expression_identifier"
+                && i["path"] == "function:fn_is_big_shift")
+    );
+
+    let mut bad = ontology();
+    bad["actions"][0]["condition"] = json!("noSuchFn(record.status)");
+    let (status, body) = send(&app, Method::PUT, "/api/ontologies/onto_order", Some(bad)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(body["error"]["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|i| i["code"] == "unknown_function"
+            && i["path"] == "action:change_date.condition"));
+
+    let mut bad = ontology();
+    bad["functions"][0]["expression"] = json!("isBigShift(params.from_date, params.to_date)");
+    let (status, body) = send(&app, Method::PUT, "/api/ontologies/onto_order", Some(bad)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        body["error"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["code"] == "recursive_function" && i["path"] == "function:fn_is_big_shift")
+    );
+
+    // 校验失败的本体一条都没落库
+    let (status, _) = send(&app, Method::GET, "/api/ontologies/onto_order", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn execute_batch_over_http_reports_per_item_results() {
+    let app = app();
+    let (rec, rec2) = setup(&app).await;
+    let rec_uri = format!("/api/ontologies/onto_order/records/{rec}");
+    let rec2_uri = format!("/api/ontologies/onto_order/records/{rec2}");
+
+    // 关闭 SO-2，让批量里有一条被前置条件拦下
+    let (status, body) = send(
+        &app,
+        Method::PATCH,
+        &rec2_uri,
+        Some(json!({"patch": {"status": "closed"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let body = json!({
+        "actor": "alice",
+        "items": [
+            {"record_id": rec, "params": {"new_date": "2027-01-20", "reason": "批量改期"}, "request_key": "HB1"},
+            {"record_id": rec2, "params": {"new_date": "2027-01-21", "reason": "批量改期"}, "request_key": "HB2"},
+            {"record_id": "missing", "params": {"new_date": "2027-01-22", "reason": "批量改期"}, "request_key": "HB3"}
+        ]
+    });
+    let (status, result) = send(&app, Method::POST, BATCH_CHANGE, Some(body.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["total"], 3);
+    assert_eq!(result["succeeded"], 1);
+    assert_eq!(result["failed"], 2);
+    assert_eq!(result["awaiting_approval"], 0);
+    assert_eq!(result["idempotent"], 0);
+    let results = result["results"].as_array().unwrap();
+    assert_eq!(results[0]["ok"], true);
+    assert_eq!(results[0]["status"], 201);
+    assert_eq!(results[0]["outcome"]["outcome"], "done");
+    assert_eq!(results[0]["outcome"]["receipt"]["status"], "succeeded");
+    assert_eq!(results[1]["ok"], false);
+    assert_eq!(results[1]["status"], 422);
+    assert_eq!(results[1]["error"]["code"], "PRECONDITION_FAILED");
+    assert_eq!(results[2]["status"], 404);
+    assert_eq!(results[2]["error"]["code"], "RECORD_NOT_FOUND");
+
+    let (_, so1) = send(&app, Method::GET, &rec_uri, None).await;
+    assert_eq!(so1["data"]["promised_date"], "2027-01-20");
+    let (_, so2) = send(&app, Method::GET, &rec2_uri, None).await;
+    assert_eq!(so2["data"]["promised_date"], "2027-01-10");
+
+    // 重放同一批：第一条幂等 200 不再写，后两条仍失败
+    let (status, replay) = send(&app, Method::POST, BATCH_CHANGE, Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["succeeded"], 1);
+    assert_eq!(replay["failed"], 2);
+    assert_eq!(replay["idempotent"], 1);
+    assert_eq!(replay["results"][0]["status"], 200);
+    assert_eq!(replay["results"][0]["outcome"]["idempotent"], true);
+
+    // 信封级错误：批量内请求编号重复 → 整批 400 且一条都不写
+    let dup = json!({"actor": "alice", "items": [
+        {"record_id": rec, "params": {"new_date": "2027-02-01", "reason": "dupe"}, "request_key": "D0"},
+        {"record_id": rec, "params": {"new_date": "2027-02-02", "reason": "dupe"}, "request_key": "D0"}
+    ]});
+    let (status, err) = send(&app, Method::POST, BATCH_CHANGE, Some(dup)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "DUPLICATE_REQUEST_KEY");
+    let (_, still) = send(&app, Method::GET, &rec_uri, None).await;
+    assert_eq!(still["data"]["promised_date"], "2027-01-20");
+
+    // 空 items → 400
+    let (status, err) = send(
+        &app,
+        Method::POST,
+        BATCH_CHANGE,
+        Some(json!({"actor": "alice", "items": []})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "BATCH_EMPTY");
+
+    // 智能体调需人工确认的动作 → 整批 428，无写入
+    let agent = json!({"actor": "agent-1", "as_agent": true, "items": [
+        {"record_id": rec, "params": {"new_date": "2027-02-05", "reason": "agent"}, "request_key": "A0"}
+    ]});
+    let (status, err) = send(&app, Method::POST, BATCH_CHANGE, Some(agent)).await;
+    assert_eq!(status, StatusCode::from_u16(428).unwrap());
+    assert_eq!(err["error"]["code"], "ACTION_CONFIRMATION_REQUIRED");
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("不要换用其他工具绕过")
+    );
+
+    // 再建一张 open 订单，用于同一批里同时覆盖 202 待审批与 201 直接执行
+    let (status, created) = send(
+        &app,
+        Method::POST,
+        "/api/ontologies/onto_order/records",
+        Some(json!({"object_type": "order", "data": {"name": "SO-3", "status": "open", "promised_date": "2027-01-10"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let rec3 = created["id"].as_str().unwrap().to_string();
+    let batch_ext = json!({"actor": "alice", "items": [
+        {"record_id": rec, "params": {"new_date": "2027-03-01", "reason": "大批量"}, "request_key": "HE1"},
+        {"record_id": rec3, "params": {"new_date": "2027-01-21", "reason": "小改"}, "request_key": "HE2"}
+    ]});
+    let (status, ext) = send(&app, Method::POST, BATCH_EXTEND, Some(batch_ext)).await;
+    assert_eq!(status, StatusCode::OK, "{ext}");
+    assert_eq!(ext["awaiting_approval"], 1);
+    assert_eq!(ext["succeeded"], 1);
+    assert_eq!(ext["failed"], 0);
+    assert_eq!(ext["results"][0]["status"], 202);
+    assert_eq!(ext["results"][0]["outcome"]["outcome"], "awaiting_approval");
+    assert_eq!(ext["results"][1]["status"], 201);
+    assert_eq!(ext["results"][1]["outcome"]["outcome"], "done");
+
+    // 待审批的那条锁住记录：PATCH 409；审批通过后按快照写回
+    let approval_id = ext["results"][0]["outcome"]["approval"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, locked) = send(
+        &app,
+        Method::PATCH,
+        &rec_uri,
+        Some(json!({"patch": {"note": "先改备注"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(locked["error"]["code"], "RECORD_LOCKED");
+    let (status, approved) = send(
+        &app,
+        Method::POST,
+        &format!("/api/ontologies/onto_order/approvals/{approval_id}/approve"),
+        Some(json!({"approver": "delivery_head", "note": "同意"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    let (_, so1b) = send(&app, Method::GET, &rec_uri, None).await;
+    assert_eq!(so1b["data"]["promised_date"], "2027-03-01");
+    assert_eq!(so1b["data"]["requested_date"], "2027-03-01");
+    assert_eq!(so1b["data"]["change_reason"], "大批量");
 }

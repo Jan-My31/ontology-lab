@@ -15,7 +15,10 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use onto_core::{Diff, Issue, Ontology, Severity, diff};
 use onto_exec::ledger::{ApprovalRequest, Receipt};
-use onto_exec::{Compensation, ExecError, ExecOutcome, ExecuteRequest, Executor};
+use onto_exec::{
+    BatchItem, BatchRequest, BatchResult, Compensation, ExecError, ExecOutcome, ExecuteRequest,
+    Executor,
+};
 use onto_store::{Backend, Direction, Neighbor, Provenance, Record, Relation, StoreError};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -75,6 +78,10 @@ where
         .route(
             "/api/ontologies/{id}/actions/{aid}/execute",
             post(execute_action),
+        )
+        .route(
+            "/api/ontologies/{id}/actions/{aid}/execute-batch",
+            post(execute_batch),
         )
         .route("/api/ontologies/{id}/receipts", get(list_receipts))
         .route(
@@ -136,6 +143,24 @@ pub struct ExecuteBody {
     /// 智能体发起时置真，触发 AI 治理（暴露范围与人工确认）。
     #[serde(default)]
     pub as_agent: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BatchExecuteItem {
+    pub record_id: String,
+    #[serde(default)]
+    pub params: Map<String, Value>,
+    pub request_key: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BatchExecuteBody {
+    pub actor: String,
+    /// 智能体发起时置真，触发 AI 治理（与单条执行一致）。
+    #[serde(default)]
+    pub as_agent: bool,
+    #[serde(default)]
+    pub items: Vec<BatchExecuteItem>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -309,7 +334,7 @@ async fn save_ontology<B: Backend + Send>(
     }
     // 结构校验（onto-core）与表达式语法校验（onto-exec）合并，有 error 不落库
     let mut issues = onto_core::validate(&onto);
-    issues.extend(Executor::validate_actions(&onto));
+    issues.extend(Executor::validate_expressions(&onto));
     if issues.iter().any(|i| i.severity == Severity::Error) {
         return Err(ApiError::from_store(StoreError::Issues(issues)));
     }
@@ -527,6 +552,43 @@ async fn execute_action<B: Backend + Send>(
         ExecOutcome::AwaitingApproval { .. } => StatusCode::ACCEPTED,
     };
     Ok((status, Json(outcome)))
+}
+
+async fn execute_batch<B: Backend + Send>(
+    State(state): State<ApiState<B>>,
+    Path((id, aid)): Path<(String, String)>,
+    body: Result<Json<BatchExecuteBody>, JsonRejection>,
+) -> Result<Json<BatchResult>, ApiError> {
+    let body = body_json(body)?;
+    let onto = {
+        let store = lock(&state.store)?;
+        store.get_ontology(&id).map_err(ApiError::from_store)?
+    };
+    let items: Vec<BatchItem> = body
+        .items
+        .iter()
+        .map(|it| BatchItem {
+            record_id: &it.record_id,
+            params: &it.params,
+            request_key: &it.request_key,
+        })
+        .collect();
+    // 加锁顺序与单条执行、补偿一致：先执行器后存储
+    let exec = lock(&state.exec)?;
+    let store = lock(&state.store)?;
+    let result = exec
+        .execute_batch(
+            &*store,
+            &onto,
+            &BatchRequest {
+                action_id: &aid,
+                actor: &body.actor,
+                as_agent: body.as_agent,
+                items: &items,
+            },
+        )
+        .map_err(ApiError::from_exec)?;
+    Ok(Json(result))
 }
 
 async fn list_receipts<B: Backend + Send>(

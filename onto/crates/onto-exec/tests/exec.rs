@@ -1,6 +1,8 @@
 use onto_core::Ontology;
 use onto_exec::ledger::{ApprovalRequest, ApprovalStatus, Ledger, ReceiptStatus};
-use onto_exec::{ExecError, ExecOutcome, ExecuteRequest, Executor};
+use onto_exec::{
+    BatchItem, BatchRequest, ExecError, ExecOutcome, ExecuteRequest, Executor, MAX_BATCH_ITEMS,
+};
 use onto_store::Backend;
 use onto_store::sql::{SqlStore, Sqlite};
 use serde_json::{Map, Value, json};
@@ -22,6 +24,25 @@ fn demo() -> Ontology {
                 {"name": "note", "data_type": "text"}
             ]
         }],
+        "functions": [
+            {
+                "id": "fn_is_big_shift",
+                "name": "isBigShift",
+                "label": "是否大跨度延期",
+                "params": [
+                    {"name": "from_date", "data_type": "date"},
+                    {"name": "to_date", "data_type": "date"}
+                ],
+                "expression": "daysBetween(params.from_date, params.to_date) > 14"
+            },
+            {
+                "id": "fn_note_for",
+                "name": "noteFor",
+                "label": "改期备注",
+                "params": [{"name": "to_date", "data_type": "date"}],
+                "expression": "\"改期至 \" + params.to_date"
+            }
+        ],
         "actions": [
             {
                 "id": "change_date",
@@ -55,7 +76,7 @@ fn demo() -> Ontology {
                     {"property": "change_reason", "expression": "params.reason"}
                 ],
                 "approval": {
-                    "when": "daysBetween(record.promised_date, params.new_date) > 14",
+                    "when": "isBigShift(record.promised_date, params.new_date)",
                     "approvers": ["delivery_head"]
                 }
             },
@@ -98,7 +119,7 @@ impl Env {
     fn new() -> Self {
         let store = SqlStore::new(Sqlite::open(":memory:").unwrap()).unwrap();
         let onto = demo();
-        assert!(onto_exec::Executor::validate_actions(&onto).is_empty());
+        assert!(onto_exec::Executor::validate_expressions(&onto).is_empty());
         store.save_ontology(&onto).unwrap();
         let open = store
             .insert_record(
@@ -846,15 +867,405 @@ fn compensate_restores_and_guards_conflicts() {
 }
 
 #[test]
-fn validate_actions_reports_expression_syntax() {
+fn validate_expressions_reports_expression_syntax() {
     let mut onto = demo();
     onto.actions[0].condition = Some("record.status ==".into());
     onto.actions[1].approval.as_mut().unwrap().when = "daysBetween(".into();
     onto.actions[2].assignments[0].expression = "params..x".into();
-    let issues = Executor::validate_actions(&onto);
+    let issues = Executor::validate_expressions(&onto);
     let codes: Vec<&str> = issues.iter().map(|i| i.code.as_str()).collect();
     assert!(codes.contains(&"invalid_condition_expression"));
     assert!(codes.contains(&"invalid_approval_expression"));
     assert!(codes.contains(&"invalid_assignment_expression"));
     assert!(issues.iter().all(|i| i.path.starts_with("action:")));
+}
+
+#[test]
+fn validate_expressions_checks_function_library() {
+    // 正常：demo 本体（动作审批条件调用了 isBigShift）无问题
+    assert!(Executor::validate_expressions(&demo()).is_empty());
+
+    let mut onto = demo();
+    // 函数体语法错误
+    onto.functions[0].expression = "daysBetween(".into();
+    let issues = Executor::validate_expressions(&onto);
+    assert!(
+        issues.iter().any(
+            |i| i.code == "invalid_function_expression" && i.path == "function:fn_is_big_shift"
+        ),
+        "{issues:?}"
+    );
+
+    // 函数体里不能读 record（只能读 params 与 today）
+    let mut onto = demo();
+    onto.functions[0].expression = "record.status == \"open\"".into();
+    let issues = Executor::validate_expressions(&onto);
+    assert!(
+        issues
+            .iter()
+            .any(|i| i.code == "invalid_expression_identifier"
+                && i.path == "function:fn_is_big_shift"),
+        "{issues:?}"
+    );
+
+    // 动作调用未定义函数 / 实参个数不符
+    let mut onto = demo();
+    onto.actions[0].condition = Some("noSuchFn(record.status)".into());
+    let issues = Executor::validate_expressions(&onto);
+    assert!(
+        issues
+            .iter()
+            .any(|i| i.code == "unknown_function" && i.path == "action:change_date.condition"),
+        "{issues:?}"
+    );
+
+    let mut onto = demo();
+    onto.actions[1].approval = Some(onto_core::ApprovalPolicy {
+        when: "isBigShift(record.promised_date)".to_string(),
+        approvers: vec!["delivery_head".into()],
+    });
+    let issues = Executor::validate_expressions(&onto);
+    assert!(
+        issues.iter().any(|i| i.code == "function_arity_mismatch"
+            && i.path == "action:request_extension.approval.when"),
+        "{issues:?}"
+    );
+
+    // 动作里用未知标识符
+    let mut onto = demo();
+    onto.actions[0].assignments[0].expression = "ghost.x".into();
+    let issues = Executor::validate_expressions(&onto);
+    assert!(
+        issues
+            .iter()
+            .any(|i| i.code == "invalid_expression_identifier"
+                && i.path == "action:change_date.assignment:promised_date"),
+        "{issues:?}"
+    );
+
+    // 递归（含间接递归）在保存时拦截
+    let mut onto = demo();
+    onto.functions[1].expression = "isBigShift(params.to_date, params.to_date)".into();
+    onto.functions.push(onto_core::FunctionDef {
+        id: "fn_a".into(),
+        name: "callA".into(),
+        params: vec![],
+        expression: "callB()".into(),
+        ..Default::default()
+    });
+    onto.functions.push(onto_core::FunctionDef {
+        id: "fn_b".into(),
+        name: "callB".into(),
+        params: vec![],
+        expression: "callA()".into(),
+        ..Default::default()
+    });
+    let issues = Executor::validate_expressions(&onto);
+    assert!(
+        issues.iter().any(|i| i.code == "recursive_function"),
+        "{issues:?}"
+    );
+}
+
+#[test]
+fn functions_work_in_assignments_and_conditions() {
+    let env = Env::new();
+    let mut onto = env.onto.clone();
+    onto.actions.push(onto_core::ActionDef {
+        id: "annotate_change".into(),
+        name: "annotateChange".into(),
+        label: "带备注改期".into(),
+        object_type: "order".into(),
+        params: vec![onto_core::Property {
+            name: "new_date".into(),
+            data_type: onto_core::DataType::Date,
+            required: true,
+            ..Default::default()
+        }],
+        condition: Some("isBigShift(record.promised_date, params.new_date)".to_string()),
+        assignments: vec![
+            onto_core::FieldAssignment {
+                property: "promised_date".into(),
+                expression: "params.new_date".into(),
+            },
+            onto_core::FieldAssignment {
+                property: "note".into(),
+                expression: "noteFor(params.new_date)".into(),
+            },
+        ],
+        ..Default::default()
+    });
+    assert!(Executor::validate_expressions(&onto).is_empty());
+
+    // 条件：跨度 21 天 > 14，放行；赋值里 noteFor 把日期拼进备注
+    let out = env
+        .exec
+        .execute(
+            &env.store,
+            &onto,
+            &ExecuteRequest {
+                action_id: "annotate_change",
+                record_id: &env.open,
+                params: &obj(json!({"new_date": "2027-01-31"})),
+                request_key: "F1",
+                actor: "alice",
+                as_agent: false,
+            },
+        )
+        .unwrap();
+    assert!(matches!(out, ExecOutcome::Done { .. }));
+    assert_eq!(env.record(&env.open)["promised_date"], "2027-01-31");
+    assert_eq!(env.record(&env.open)["note"], "改期至 2027-01-31");
+
+    // 条件：另一张已关闭的订单，跨度 21 天满足 isBigShift，但 status=closed 不满足？这里没写 status 条件，
+    // 所以改为验证小跨度（3 天）被函数条件拦下，且不落回执
+    let _ = &env.closed;
+    let err = env
+        .exec
+        .execute(
+            &env.store,
+            &onto,
+            &ExecuteRequest {
+                action_id: "annotate_change",
+                record_id: &env.open,
+                params: &obj(json!({"new_date": "2027-02-03"})),
+                request_key: "F2",
+                actor: "alice",
+                as_agent: false,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "PRECONDITION_FAILED");
+    assert_eq!(err.status, 422);
+    assert!(env.exec.ledger().get_receipt("F2").unwrap().is_none());
+}
+
+#[test]
+fn execute_batch_handles_partial_failure_and_replay() {
+    let env = Env::new();
+    let p_dup1 = obj(json!({"new_date": "2027-01-20", "reason": "批量"}));
+    let p_dup2 = obj(json!({"new_date": "2027-01-21", "reason": "批量"}));
+    let dup_items = vec![
+        BatchItem {
+            record_id: &env.open,
+            params: &p_dup1,
+            request_key: "B1",
+        },
+        BatchItem {
+            record_id: &env.closed,
+            params: &p_dup2,
+            request_key: "B1",
+        },
+    ];
+    let err = env
+        .exec
+        .execute_batch(
+            &env.store,
+            &env.onto,
+            &BatchRequest {
+                action_id: "change_date",
+                actor: "alice",
+                as_agent: false,
+                items: &dup_items,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "DUPLICATE_REQUEST_KEY");
+    // 信封错误时一条都不执行
+    assert!(env.exec.ledger().get_receipt("B1").unwrap().is_none());
+
+    // 正常批量：SO-1 成功、SO-2 已关闭被前置条件拦下（部分失败不回滚）、不存在的记录 404
+    let p1 = obj(json!({"new_date": "2027-01-20", "reason": "批量改期"}));
+    let p2 = obj(json!({"new_date": "2027-01-21", "reason": "批量改期"}));
+    let p3 = obj(json!({"new_date": "2027-01-22", "reason": "批量改期"}));
+    let items = vec![
+        BatchItem {
+            record_id: &env.open,
+            params: &p1,
+            request_key: "B1",
+        },
+        BatchItem {
+            record_id: &env.closed,
+            params: &p2,
+            request_key: "B2",
+        },
+        BatchItem {
+            record_id: "missing-record",
+            params: &p3,
+            request_key: "B3",
+        },
+    ];
+    let batch = env
+        .exec
+        .execute_batch(
+            &env.store,
+            &env.onto,
+            &BatchRequest {
+                action_id: "change_date",
+                actor: "alice",
+                as_agent: false,
+                items: &items,
+            },
+        )
+        .unwrap();
+    assert_eq!(batch.total, 3);
+    assert_eq!(batch.succeeded, 1);
+    assert_eq!(batch.awaiting_approval, 0);
+    assert_eq!(batch.failed, 2);
+    assert_eq!(batch.idempotent, 0);
+    assert_eq!(batch.results[0].status, 201);
+    assert!(batch.results[0].ok);
+    assert_eq!(batch.results[1].status, 422);
+    assert_eq!(
+        batch.results[1].error.as_ref().unwrap().code,
+        "PRECONDITION_FAILED"
+    );
+    assert_eq!(batch.results[2].status, 404);
+    assert_eq!(
+        batch.results[2].error.as_ref().unwrap().code,
+        "RECORD_NOT_FOUND"
+    );
+    assert_eq!(env.record(&env.open)["promised_date"], "2027-01-20");
+    // 条件拦截与记录不存在都不落回执
+    assert!(env.exec.ledger().get_receipt("B2").unwrap().is_none());
+    assert!(env.exec.ledger().get_receipt("B3").unwrap().is_none());
+
+    // 重跑同一批：B1 幂等重放（status 200），B2/B3 仍失败，不重复写
+    let replay = env
+        .exec
+        .execute_batch(
+            &env.store,
+            &env.onto,
+            &BatchRequest {
+                action_id: "change_date",
+                actor: "alice",
+                as_agent: false,
+                items: &items,
+            },
+        )
+        .unwrap();
+    assert_eq!(replay.succeeded, 1);
+    assert_eq!(replay.failed, 2);
+    assert_eq!(replay.idempotent, 1);
+    assert_eq!(replay.results[0].status, 200);
+    assert_eq!(env.record(&env.open)["promised_date"], "2027-01-20");
+
+    // 批量里命中审批策略的条目返回 202 待审批，未命中的直接 201
+    let third = env
+        .store
+        .insert_record(
+            &env.onto.id,
+            "order",
+            &obj(json!({"name": "SO-4", "status": "open", "promised_date": "2027-01-10"})),
+            &[],
+        )
+        .unwrap()
+        .id;
+    let pe1 = obj(json!({"new_date": "2027-03-01", "reason": "大批量延期"}));
+    let pe2 = obj(json!({"new_date": "2027-01-25", "reason": "小改"}));
+    let ext_items = vec![
+        BatchItem {
+            record_id: &third,
+            params: &pe1,
+            request_key: "E-B1",
+        },
+        BatchItem {
+            record_id: &env.open,
+            params: &pe2,
+            request_key: "E-B2",
+        },
+    ];
+    let ext = env
+        .exec
+        .execute_batch(
+            &env.store,
+            &env.onto,
+            &BatchRequest {
+                action_id: "request_extension",
+                actor: "alice",
+                as_agent: false,
+                items: &ext_items,
+            },
+        )
+        .unwrap();
+    assert_eq!(ext.awaiting_approval, 1);
+    assert_eq!(ext.succeeded, 1);
+    assert_eq!(ext.failed, 0);
+    assert_eq!(ext.results[0].status, 202);
+    assert_eq!(ext.results[1].status, 201);
+
+    // 信封级拒绝：空 items、actor 为空、超上限、动作不存在、智能体调未暴露动作
+    let empty: Vec<BatchItem> = Vec::new();
+    let err = env
+        .exec
+        .execute_batch(
+            &env.store,
+            &env.onto,
+            &BatchRequest {
+                action_id: "change_date",
+                actor: "alice",
+                as_agent: false,
+                items: &empty,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "BATCH_EMPTY");
+    let one = vec![BatchItem {
+        record_id: &env.open,
+        params: &p1,
+        request_key: "X1",
+    }];
+    let err = env
+        .exec
+        .execute_batch(
+            &env.store,
+            &env.onto,
+            &BatchRequest {
+                action_id: "change_date",
+                actor: "  ",
+                as_agent: false,
+                items: &one,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "ACTOR_REQUIRED");
+    let err = env
+        .exec
+        .execute_batch(
+            &env.store,
+            &env.onto,
+            &BatchRequest {
+                action_id: "no_such_action",
+                actor: "alice",
+                as_agent: false,
+                items: &one,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "ACTION_NOT_FOUND");
+    let mut big = Vec::new();
+    let keys: Vec<String> = (0..=MAX_BATCH_ITEMS).map(|i| format!("K{i}")).collect();
+    for k in &keys {
+        big.push(BatchItem {
+            record_id: &env.open,
+            params: &p1,
+            request_key: k,
+        });
+    }
+    let err = env
+        .exec
+        .execute_batch(
+            &env.store,
+            &env.onto,
+            &BatchRequest {
+                action_id: "change_date",
+                actor: "alice",
+                as_agent: false,
+                items: &big,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "BATCH_TOO_LARGE");
+    // 超上限时一条都不执行
+    assert!(env.exec.ledger().get_receipt("K0").unwrap().is_none());
 }

@@ -348,6 +348,89 @@ pub fn validate(onto: &Ontology) -> Vec<Issue> {
         }
     }
 
+    // 可复用函数
+    let mut seen_function_id = HashSet::new();
+    let mut seen_function_name = HashSet::new();
+    for f in &onto.functions {
+        let path = format!("function:{}", f.id);
+        if f.id.trim().is_empty() {
+            issues.push(Issue::error("function_id_blank", &path, "函数 id 不能为空"));
+        }
+        if !seen_function_id.insert(f.id.as_str()) {
+            issues.push(Issue::error("duplicate_function_id", &path, "函数 id 重复"));
+        }
+        if !is_valid_function_name(&f.name) {
+            issues.push(Issue::error(
+                "invalid_function_name",
+                format!("{path}.name"),
+                format!(
+                    "函数名 {} 必须是合法标识符（字母或下划线开头，只含字母数字下划线），且不能占用 record/params/today/true/false/null 与内置函数名",
+                    f.name
+                ),
+            ));
+        } else if !seen_function_name.insert(f.name.as_str()) {
+            issues.push(Issue::error(
+                "duplicate_function_name",
+                format!("{path}.name"),
+                format!("函数名 {} 重复", f.name),
+            ));
+        }
+        if f.expression.trim().is_empty() {
+            issues.push(Issue::error(
+                "function_without_expression",
+                &path,
+                "函数体表达式为空",
+            ));
+        }
+        let mut seen_param = HashSet::new();
+        for p in &f.params {
+            let ppath = format!("{path}.param:{}", p.name);
+            if p.name.trim().is_empty() {
+                issues.push(Issue::error(
+                    "function_param_blank",
+                    &ppath,
+                    "函数参数名不能为空",
+                ));
+            } else if !seen_param.insert(p.name.as_str()) {
+                issues.push(Issue::error(
+                    "duplicate_function_param",
+                    &ppath,
+                    "函数参数名重复",
+                ));
+            }
+            if p.data_type == DataType::Enum {
+                match p.enum_ref.as_deref() {
+                    None => issues.push(Issue::error(
+                        "enum_ref_missing",
+                        &ppath,
+                        "枚举参数没有指定枚举",
+                    )),
+                    Some(r) if !enum_ids.contains(r) => issues.push(Issue::error(
+                        "unknown_enum",
+                        &ppath,
+                        format!("引用的枚举 {r} 不存在"),
+                    )),
+                    Some(_) => {}
+                }
+            }
+            if p.data_type == DataType::Reference {
+                match p.reference.as_deref() {
+                    None => issues.push(Issue::error(
+                        "reference_missing",
+                        &ppath,
+                        "引用参数没有指定对象类型",
+                    )),
+                    Some(r) if !type_ids.contains(r) => issues.push(Issue::error(
+                        "unknown_reference",
+                        &ppath,
+                        format!("引用的对象类型 {r} 不存在"),
+                    )),
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+
     // 术语
     let mut seen_term = HashSet::new();
     for t in &onto.terms {
@@ -374,6 +457,30 @@ pub fn validate(onto: &Ontology) -> Vec<Issue> {
     }
 
     issues
+}
+
+/// 函数名是否可用作表达式里的调用名。
+fn is_valid_function_name(name: &str) -> bool {
+    const RESERVED: [&str; 9] = [
+        "record",
+        "params",
+        "today",
+        "daysBetween",
+        "len",
+        "coalesce",
+        "true",
+        "false",
+        "null",
+    ];
+    if name.is_empty() || RESERVED.contains(&name) {
+        return false;
+    }
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// 术语引用是否落在真实元素上：`object:<id>` / `property:<objectId>.<name>` / `relation:<id>`。

@@ -15,7 +15,8 @@ pub mod version;
 
 pub use model::{
     ActionDef, AiGovernance, ApprovalPolicy, Cardinality, Constraint, ConstraintKind, DataType,
-    EnumDef, EnumValue, FieldAssignment, ObjectType, Ontology, Property, RelationType, Term,
+    EnumDef, EnumValue, FieldAssignment, FunctionDef, ObjectType, Ontology, Property, RelationType,
+    Term,
 };
 pub use validate::{
     Issue, Severity, check_properties, validate, validate_record, validate_relation_record,
@@ -332,6 +333,149 @@ mod tests {
         assert!(codes.contains(&"duplicate_action_param".to_string()));
         assert!(codes.contains(&"unknown_assignment_property".to_string()));
         assert!(codes.contains(&"approval_without_approvers".to_string()));
+    }
+
+    fn function<'a>(
+        onto: &'a mut Ontology,
+        id: &str,
+        name: &str,
+        body: &str,
+    ) -> &'a mut crate::FunctionDef {
+        onto.functions.push(crate::FunctionDef {
+            id: id.into(),
+            name: name.into(),
+            params: vec![
+                prop("from_date", DataType::Date),
+                prop("to_date", DataType::Date),
+            ],
+            expression: body.into(),
+            ..Default::default()
+        });
+        onto.functions.last_mut().unwrap()
+    }
+
+    #[test]
+    fn function_definitions_are_validated() {
+        let mut onto = base();
+        function(
+            &mut onto,
+            "fn_big_shift",
+            "isBigShift",
+            "daysBetween(params.from_date, params.to_date) > 14",
+        );
+        assert!(validate(&onto).is_empty());
+
+        let mut bad = onto.clone();
+        bad.functions.push(crate::FunctionDef {
+            id: "fn_big_shift".into(),
+            name: "otherFn".into(),
+            expression: "1".into(),
+            ..Default::default()
+        });
+        bad.functions.push(crate::FunctionDef {
+            id: "fn_reserved".into(),
+            name: "daysBetween".into(),
+            expression: "1".into(),
+            ..Default::default()
+        });
+        bad.functions.push(crate::FunctionDef {
+            id: "fn_dup_name".into(),
+            name: "isBigShift".into(),
+            expression: "1".into(),
+            ..Default::default()
+        });
+        bad.functions.push(crate::FunctionDef {
+            id: "fn_blank".into(),
+            name: "fnBlank".into(),
+            expression: "  ".into(),
+            ..Default::default()
+        });
+        bad.functions.push(crate::FunctionDef {
+            id: "fn_params".into(),
+            name: "fnParams".into(),
+            expression: "1".into(),
+            params: vec![
+                prop("x", DataType::String),
+                prop("x", DataType::String),
+                Property {
+                    enum_ref: Some("ghost_enum".into()),
+                    ..prop("e", DataType::Enum)
+                },
+                Property {
+                    reference: Some("ghost_object".into()),
+                    ..prop("r", DataType::Reference)
+                },
+            ],
+            ..Default::default()
+        });
+        let codes: Vec<String> = validate(&bad).into_iter().map(|i| i.code).collect();
+        for code in [
+            "duplicate_function_id",
+            "invalid_function_name",
+            "duplicate_function_name",
+            "function_without_expression",
+            "duplicate_function_param",
+            "unknown_enum",
+            "unknown_reference",
+        ] {
+            assert!(
+                codes.contains(&code.to_string()),
+                "missing {code}: {codes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn changing_a_function_is_breaking() {
+        let mut old = base();
+        action(&mut old);
+        old.actions[0].condition = Some("isBigShift(record.promised_date, params.new_date)".into());
+        function(
+            &mut old,
+            "fn_big_shift",
+            "isBigShift",
+            "daysBetween(params.from_date, params.to_date) > 14",
+        );
+
+        let mut added = old.clone();
+        added.version = "1.1.0".into();
+        added.functions.push(crate::FunctionDef {
+            id: "fn_min".into(),
+            name: "minQty".into(),
+            params: vec![prop("a", DataType::Integer)],
+            expression: "params.a".into(),
+            ..Default::default()
+        });
+        assert!(!diff(&old, &added).breaking);
+
+        let mut label_only = old.clone();
+        label_only.version = "1.1.0".into();
+        label_only.functions[0].label = "大跨度延期".into();
+        assert!(!diff(&old, &label_only).breaking);
+
+        let mut body = old.clone();
+        body.version = "2.0.0".into();
+        body.functions[0].expression = "daysBetween(params.from_date, params.to_date) > 30".into();
+        let d = diff(&old, &body);
+        assert!(d.breaking);
+        assert!(d.impacted.contains(&"order".to_string()));
+        assert!(
+            d.changes
+                .iter()
+                .any(|c| c.path == "function:fn_big_shift.expression" && c.breaking)
+        );
+
+        let mut removed = old.clone();
+        removed.version = "2.0.0".into();
+        removed.functions.clear();
+        let d = diff(&old, &removed);
+        assert!(d.breaking);
+        assert!(d.impacted.contains(&"order".to_string()));
+        assert!(
+            d.changes
+                .iter()
+                .any(|c| c.path == "function:fn_big_shift" && c.kind == ChangeKind::Removed)
+        );
     }
 
     #[test]

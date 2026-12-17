@@ -2,7 +2,7 @@
 //!
 //! 对应 qOntology 的「版本与变更影响：对比修改内容，检查依赖与兼容性，定位可能受影响的服务和应用」。
 
-use crate::model::{DataType, Ontology};
+use crate::model::{ActionDef, DataType, FunctionDef, Ontology};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -94,6 +94,7 @@ pub fn diff(a: &Ontology, b: &Ontology) -> Diff {
     diff_relations(a, b, &mut changes, &mut touched);
     diff_enums(a, b, &mut changes, &mut touched);
     diff_actions(a, b, &mut changes, &mut touched);
+    diff_functions(a, b, &mut changes, &mut touched);
 
     let breaking = changes.iter().any(|c| c.breaking);
     let impacted = if breaking {
@@ -538,4 +539,150 @@ fn diff_actions(
             ));
         }
     }
+}
+
+/// 函数库差异：删函数或改参数/函数体算破坏（调用方结果可能变化），
+/// 被动作表达式引用的函数变动会波及这些动作所挂的对象类型；改名、改标签/说明不算破坏。
+fn diff_functions(
+    a: &Ontology,
+    b: &Ontology,
+    changes: &mut Vec<Change>,
+    touched: &mut BTreeSet<String>,
+) {
+    let old: BTreeMap<&str, &FunctionDef> =
+        a.functions.iter().map(|f| (f.id.as_str(), f)).collect();
+    let new: BTreeMap<&str, &FunctionDef> =
+        b.functions.iter().map(|f| (f.id.as_str(), f)).collect();
+
+    for (id, f) in &new {
+        if !old.contains_key(id) {
+            changes.push(added(format!("function:{id}"), f.name.clone(), false));
+        }
+    }
+    for (id, f) in &old {
+        if !new.contains_key(id) {
+            changes.push(removed(format!("function:{id}"), f.name.clone(), true));
+            touch_function_callers(b, &f.name, touched);
+        }
+    }
+    for (id, new_f) in &new {
+        let Some(old_f) = old.get(id) else { continue };
+        let path = format!("function:{id}");
+        if old_f.name != new_f.name {
+            changes.push(changed(
+                format!("{path}.name"),
+                old_f.name.clone(),
+                new_f.name.clone(),
+                true,
+            ));
+            touch_function_callers(b, &old_f.name, touched);
+            touch_function_callers(b, &new_f.name, touched);
+        }
+        if old_f.label != new_f.label {
+            changes.push(changed(
+                format!("{path}.label"),
+                old_f.label.clone(),
+                new_f.label.clone(),
+                false,
+            ));
+        }
+        if old_f.description != new_f.description {
+            changes.push(changed(
+                format!("{path}.description"),
+                old_f.description.clone(),
+                new_f.description.clone(),
+                false,
+            ));
+        }
+        if old_f.params != new_f.params {
+            changes.push(changed(
+                format!("{path}.params"),
+                format!("{:?}", old_f.params),
+                format!("{:?}", new_f.params),
+                true,
+            ));
+            touch_function_callers(b, &new_f.name, touched);
+        }
+        if old_f.expression != new_f.expression {
+            changes.push(changed(
+                format!("{path}.expression"),
+                old_f.expression.clone(),
+                new_f.expression.clone(),
+                true,
+            ));
+            touch_function_callers(b, &new_f.name, touched);
+        }
+    }
+}
+
+/// 找出新版本里调用了指定函数名的动作，把它们所挂对象类型记入影响面。
+fn touch_function_callers(onto: &Ontology, name: &str, touched: &mut BTreeSet<String>) {
+    for action in &onto.actions {
+        if action_uses_function(action, name) {
+            touched.insert(action.object_type.clone());
+        }
+    }
+}
+
+fn action_uses_function(action: &ActionDef, name: &str) -> bool {
+    if let Some(cond) = action.condition.as_deref()
+        && expr_calls_function(cond, name)
+    {
+        return true;
+    }
+    if action
+        .assignments
+        .iter()
+        .any(|f| expr_calls_function(&f.expression, name))
+    {
+        return true;
+    }
+    action
+        .approval
+        .as_ref()
+        .is_some_and(|ap| expr_calls_function(&ap.when, name))
+}
+
+/// 粗粒度扫描表达式里是否把 `name` 当作函数调用（跳过字符串字面量，忽略空白）。
+fn expr_calls_function(expr: &str, name: &str) -> bool {
+    let chars: Vec<char> = expr.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '"' || c == '\'' {
+            let quote = c;
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let ident: String = chars[start..i].iter().collect();
+            if ident == name {
+                let mut j = i;
+                while j < chars.len() && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                if j < chars.len() && chars[j] == '(' {
+                    return true;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
 }

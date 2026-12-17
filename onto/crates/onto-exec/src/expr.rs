@@ -2,9 +2,12 @@
 //!
 //! 语法：`record.promised_date`、`params.new_date`、`today`、字符串/数字/布尔/null 字面量，
 //! 比较 `== != < <= > >=`，逻辑 `&& || !`，算术 `+ - * /`，函数 `today()`、`daysBetween(a, b)`、
-//! `len(x)`、`coalesce(a, b, ...)`。成员缺失按 `null` 处理，不报错。
+//! `len(x)`、`coalesce(a, b, ...)`，以及本体函数库里按 `name(...)` 调用的自定义函数。
+//! 成员缺失按 `null` 处理，不报错。
 
+use onto_core::FunctionDef;
 use serde_json::{Map, Number, Value};
+use std::collections::BTreeSet;
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -37,7 +40,12 @@ pub struct EvalContext<'a> {
     pub record: &'a Map<String, Value>,
     pub params: &'a Map<String, Value>,
     pub today: &'a str,
+    /// 本体函数库：表达式里的 `name(...)` 会在这里按 `name` 查找。
+    pub functions: &'a [FunctionDef],
 }
+
+/// 用户函数最大嵌套层数：静态校验会拦截递归，这里再兜底防运行时爆栈。
+const MAX_FUNCTION_DEPTH: usize = 16;
 
 #[derive(Debug, Clone, PartialEq)]
 enum Token {
@@ -395,13 +403,69 @@ fn days_from_civil((y, m, d): (i64, i64, i64)) -> i64 {
 }
 
 impl Expr {
-    /// 求值。`record` / `params` / `today` 由上下文提供。
+    /// 求值。`record` / `params` / `today` / 函数库由上下文提供。
     pub fn eval(&self, ctx: &EvalContext) -> Result<Value, EvalError> {
-        eval_node(&self.root, ctx)
+        eval_node(&self.root, ctx, 0)
+    }
+
+    fn eval_at(&self, ctx: &EvalContext, depth: usize) -> Result<Value, EvalError> {
+        eval_node(&self.root, ctx, depth)
+    }
+
+    /// 表达式中出现的顶层标识符（成员链取根；函数调用名不算），按字典序去重。
+    pub fn root_identifiers(&self) -> Vec<String> {
+        let mut out = BTreeSet::new();
+        collect_roots(&self.root, &mut out);
+        out.into_iter().collect()
+    }
+
+    /// 表达式中出现的函数调用 `(名字, 实参个数)`，含嵌套调用、按出现顺序。
+    pub fn calls(&self) -> Vec<(String, usize)> {
+        let mut out = Vec::new();
+        collect_calls(&self.root, &mut out);
+        out
     }
 }
 
-fn eval_node(node: &Node, ctx: &EvalContext) -> Result<Value, EvalError> {
+fn collect_roots(node: &Node, out: &mut BTreeSet<String>) {
+    match node {
+        Node::Lit(_) => {}
+        Node::Ident(name) => {
+            out.insert(name.clone());
+        }
+        Node::Member(base, _) => collect_roots(base, out),
+        Node::Call(_, args) => {
+            for a in args {
+                collect_roots(a, out);
+            }
+        }
+        Node::Not(inner) | Node::Neg(inner) => collect_roots(inner, out),
+        Node::Binary(_, l, r) => {
+            collect_roots(l, out);
+            collect_roots(r, out);
+        }
+    }
+}
+
+fn collect_calls(node: &Node, out: &mut Vec<(String, usize)>) {
+    match node {
+        Node::Call(name, args) => {
+            out.push((name.clone(), args.len()));
+            for a in args {
+                collect_calls(a, out);
+            }
+        }
+        Node::Member(base, _) => collect_calls(base, out),
+        Node::Not(inner) | Node::Neg(inner) => collect_calls(inner, out),
+        Node::Binary(_, l, r) => {
+            collect_calls(l, out);
+            collect_calls(r, out);
+        }
+        Node::Lit(_) | Node::Ident(_) => {}
+    }
+}
+
+fn eval_node(node: &Node, ctx: &EvalContext, depth: usize) -> Result<Value, EvalError> {
     match node {
         Node::Lit(v) => Ok(v.clone()),
         Node::Ident(name) => match name.as_str() {
@@ -411,14 +475,14 @@ fn eval_node(node: &Node, ctx: &EvalContext) -> Result<Value, EvalError> {
             other => Err(EvalError(format!("未知标识符 {other}"))),
         },
         Node::Member(base, field) => {
-            let v = eval_node(base, ctx)?;
+            let v = eval_node(base, ctx, depth)?;
             Ok(match v {
                 Value::Object(map) => map.get(field).cloned().unwrap_or(Value::Null),
                 _ => Value::Null,
             })
         }
-        Node::Not(inner) => Ok(Value::Bool(!truthy(&eval_node(inner, ctx)?))),
-        Node::Neg(inner) => match eval_node(inner, ctx)? {
+        Node::Not(inner) => Ok(Value::Bool(!truthy(&eval_node(inner, ctx, depth)?))),
+        Node::Neg(inner) => match eval_node(inner, ctx, depth)? {
             Value::Number(n) => {
                 let f = n.as_f64().unwrap_or(0.0);
                 Ok(number(f - f * 2.0))
@@ -429,11 +493,15 @@ fn eval_node(node: &Node, ctx: &EvalContext) -> Result<Value, EvalError> {
             if name == "today" && args.is_empty() {
                 return Ok(Value::String(ctx.today.to_string()));
             }
-            let vals: Result<Vec<Value>, _> = args.iter().map(|a| eval_node(a, ctx)).collect();
+            let vals: Result<Vec<Value>, _> =
+                args.iter().map(|a| eval_node(a, ctx, depth)).collect();
             let vals = vals?;
-            call(name, &vals)
+            match name.as_str() {
+                "today" | "daysBetween" | "len" | "coalesce" => call_builtin(name, &vals),
+                _ => call_user(name, &vals, ctx, depth),
+            }
         }
-        Node::Binary(op, l, r) => eval_binary(op, l, r, ctx),
+        Node::Binary(op, l, r) => eval_binary(op, l, r, ctx, depth),
     }
 }
 
@@ -447,7 +515,7 @@ fn number(f: f64) -> Value {
     }
 }
 
-fn call(name: &str, args: &[Value]) -> Result<Value, EvalError> {
+fn call_builtin(name: &str, args: &[Value]) -> Result<Value, EvalError> {
     match name {
         "today" => Err(EvalError("today 不需要参数".into())),
         "daysBetween" => {
@@ -484,31 +552,76 @@ fn call(name: &str, args: &[Value]) -> Result<Value, EvalError> {
     }
 }
 
-fn eval_binary(op: &str, l: &Node, r: &Node, ctx: &EvalContext) -> Result<Value, EvalError> {
+/// 调用本体函数库里的函数：实参已求值，绑定到函数自己的 `params` 后对函数体求值。
+/// 函数体看不到调用方的 `record`，只读自己的参数、`today`、内置函数与其他函数。
+fn call_user(
+    name: &str,
+    args: &[Value],
+    ctx: &EvalContext,
+    depth: usize,
+) -> Result<Value, EvalError> {
+    if depth >= MAX_FUNCTION_DEPTH {
+        return Err(EvalError(format!(
+            "函数调用超过 {MAX_FUNCTION_DEPTH} 层（疑似递归）"
+        )));
+    }
+    let Some(f) = ctx.functions.iter().find(|f| f.name == name) else {
+        return Err(EvalError(format!("未知函数 {name}")));
+    };
+    if args.len() != f.params.len() {
+        return Err(EvalError(format!(
+            "函数 {name} 需要 {} 个参数，收到 {}",
+            f.params.len(),
+            args.len()
+        )));
+    }
+    let mut bound = Map::new();
+    for (p, v) in f.params.iter().zip(args) {
+        bound.insert(p.name.clone(), v.clone());
+    }
+    let body = parse(&f.expression)
+        .map_err(|e| EvalError(format!("函数 {name} 的函数体无法解析：{e}")))?;
+    let empty = Map::new();
+    let inner = EvalContext {
+        record: &empty,
+        params: &bound,
+        today: ctx.today,
+        functions: ctx.functions,
+    };
+    body.eval_at(&inner, depth + 1)
+}
+
+fn eval_binary(
+    op: &str,
+    l: &Node,
+    r: &Node,
+    ctx: &EvalContext,
+    depth: usize,
+) -> Result<Value, EvalError> {
     match op {
         "&&" => {
-            if !truthy(&eval_node(l, ctx)?) {
+            if !truthy(&eval_node(l, ctx, depth)?) {
                 return Ok(Value::Bool(false));
             }
-            Ok(Value::Bool(truthy(&eval_node(r, ctx)?)))
+            Ok(Value::Bool(truthy(&eval_node(r, ctx, depth)?)))
         }
         "||" => {
-            if truthy(&eval_node(l, ctx)?) {
+            if truthy(&eval_node(l, ctx, depth)?) {
                 return Ok(Value::Bool(true));
             }
-            Ok(Value::Bool(truthy(&eval_node(r, ctx)?)))
+            Ok(Value::Bool(truthy(&eval_node(r, ctx, depth)?)))
         }
         "==" => Ok(Value::Bool(values_equal(
-            &eval_node(l, ctx)?,
-            &eval_node(r, ctx)?,
+            &eval_node(l, ctx, depth)?,
+            &eval_node(r, ctx, depth)?,
         ))),
         "!=" => Ok(Value::Bool(!values_equal(
-            &eval_node(l, ctx)?,
-            &eval_node(r, ctx)?,
+            &eval_node(l, ctx, depth)?,
+            &eval_node(r, ctx, depth)?,
         ))),
         "<" | "<=" | ">" | ">=" => {
-            let a = eval_node(l, ctx)?;
-            let b = eval_node(r, ctx)?;
+            let a = eval_node(l, ctx, depth)?;
+            let b = eval_node(r, ctx, depth)?;
             let ord = compare(&a, &b)?;
             let result = match op {
                 "<" => ord.is_lt(),
@@ -519,8 +632,8 @@ fn eval_binary(op: &str, l: &Node, r: &Node, ctx: &EvalContext) -> Result<Value,
             Ok(Value::Bool(result))
         }
         "+" | "-" | "*" | "/" => {
-            let a = eval_node(l, ctx)?;
-            let b = eval_node(r, ctx)?;
+            let a = eval_node(l, ctx, depth)?;
+            let b = eval_node(r, ctx, depth)?;
             if op == "+"
                 && let (Value::String(x), _) = (&a, &b)
             {

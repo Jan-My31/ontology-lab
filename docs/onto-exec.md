@@ -1,17 +1,38 @@
-# onto-exec 实测：动作执行、幂等账本、审批与补偿
+# onto-exec 实测：函数库、动作执行、幂等账本、审批与补偿、批量执行
 
-`onto/crates/onto-exec` 把动作定义（`onto-core::ActionDef`）执行成受控写入，并把执行过程落到独立账本库。对照 qOntology 的「业务逻辑与执行 + 执行中心 + 审批」，Rust 复刻第一版覆盖：**动作表达式（条件/赋值/审批触发）、参数校验、AI 治理、幂等执行账本、审批锁与批准写回、原路补偿**，并通过 `onto-api` 暴露 HTTP 接口。
+`onto/crates/onto-exec` 把动作定义（`onto-core::ActionDef`）执行成受控写入，并把执行过程落到独立账本库。当前覆盖：**函数库（可复用表达式函数）、动作表达式（条件/赋值/审批触发）、参数校验、AI 治理、幂等执行账本、审批锁与批准写回、原路补偿、批量执行**，并通过 `onto-api` 暴露 HTTP 接口。
 
 ## 怎么跑
 
 ```bash
 cd onto
-cargo test --workspace                       # core 16、store 11、exec 15（8 执行 + 7 表达式）、api 11、文档 1
+cargo test --workspace                       # core 18、store 11、exec 20（11 执行 + 9 表达式）、api 13（6 基础 + 7 动作）、文档 1
 ONTO_DB=onto.db ONTO_LEDGER=onto-exec.db cargo run -p onto-api
 ```
 
 - 对象存储与账本分库：`ONTO_DB`（本体与记录）与 `ONTO_LEDGER`（回执/审批），各自一个连接 + 互斥锁；路由层固定「先锁执行器、再锁存储」
 - 账本也可以用 `:memory:`（测试与单元测试用）
+
+## 函数库（写在 Ontology JSON 的 `functions` 里）
+
+```json
+{
+  "id": "fn_is_big_shift",
+  "name": "isBigShift",
+  "label": "是否大跨度延期",
+  "params": [
+    {"name": "from_date", "data_type": "date"},
+    {"name": "to_date", "data_type": "date"}
+  ],
+  "expression": "daysBetween(params.from_date, params.to_date) > 14"
+}
+```
+
+- 调用方式：在动作的 `condition`、`assignments[].expression`、`approval.when`（以及其他函数体）里写 `name(args...)`；实参按位置绑定到函数的 `params.<参数名>`
+- 作用域：函数体只能读自己的参数、`today` 与内置函数/其他函数，**看不到调用方的 `record`**；需要记录字段时由调用方显式传参，如 `isBigShift(record.promised_date, params.new_date)`
+- 结构校验（`onto-core::validate`）：函数 id / 名称唯一、名称须为合法标识符且不能占用 `record` / `params` / `today` / `true` / `false` / `null` 与内置函数名、参数不重名、参数枚举/引用存在、函数体非空
+- 表达式校验（`onto-exec::Executor::validate_expressions`）：函数体与动作表达式必须能解析；根标识符受作用域限制（函数体仅 `params` / `today`，动作可用 `record` / `params` / `today`）；调用的函数必须已定义；调用用户函数的实参个数必须匹配；函数调用图在保存时做三色 DFS 查环，直接/间接递归返回 422 `recursive_function`；运行时另有 16 层深度兜底
+- 版本差异（`onto-core::version`）：新增函数非破坏；删除函数、改函数名/参数/函数体算破坏，并把调用了该函数的动作所挂对象类型记入 `impacted`；改标签/说明不算破坏
 
 ## 动作定义（写在 Ontology JSON 的 `actions` 里）
 
@@ -36,7 +57,7 @@ ONTO_DB=onto.db ONTO_LEDGER=onto-exec.db cargo run -p onto-api
 }
 ```
 
-- 保存本体时做两道校验：`onto-core::validate`（动作 id 唯一、`object_type` 存在、参数重名、`params` 的枚举/引用指向存在、赋值目标必须是该对象类型的属性、审批策略要有条件与审批人）与 `onto-exec::Executor::validate_actions`（三条表达式语法可解析）。任一条 error 422 不落库
+- 保存本体时做两道校验：`onto-core::validate`（动作 id 唯一、`object_type` 存在、参数重名、`params` 的枚举/引用指向存在、赋值目标必须是该对象类型的属性、审批策略要有条件与审批人）与 `onto-exec::Executor::validate_expressions`（动作与函数的表达式静态校验：语法、作用域、未定义函数、用户函数实参个数、递归环）。任一条 error 422 不落库
 - `condition` 为空表示始终可执行；写了空串直接报 `action_condition_blank`
 - `assignments` 全部对**改前记录**与 `params` 求值，一次性组成补丁；只允许写声明过的属性
 - `ai.exposed=false` 的动作智能体拿不到（403 `ACTION_NOT_EXPOSED`）；`requires_confirmation=true` 时智能体调用返回 428，人执行不受影响
@@ -47,6 +68,7 @@ ONTO_DB=onto.db ONTO_LEDGER=onto-exec.db cargo run -p onto-api
 | 能力 | 写法 |
 | --- | --- |
 | 记录与参数 | `record.promised_date`、`params.new_date`；缺失成员按 `null` |
+| 自定义函数 | `isBigShift(record.promised_date, params.new_date)`（定义在本体 `functions`，可嵌套调用） |
 | 日期与函数 | `today` 或 `today()`（UTC 日期）、`daysBetween(from, to)`（`to - from` 天数）、`len(x)`、`coalesce(a, b, ...)` |
 | 比较与逻辑 | `== != < <= > >=`、`&& \|\| !`（短路）；数字按数值比，日期用 ISO 字符串字典序 |
 | 算术 | `+ - * /`、括号、一元负号；`+` 左侧是字符串时做拼接 |
@@ -55,6 +77,9 @@ ONTO_DB=onto.db ONTO_LEDGER=onto-exec.db cargo run -p onto-api
 求值错误给稳定消息：未知标识符、未知函数、不能比较大小、除数为 0、不是日期、`len` 不支持的类型。语法错误带字符位置。
 
 ## 执行顺序（`Executor::execute`）
+
+> 保存本体时 `validate_expressions` 已确保条件/赋值/审批里的函数都能解析；执行时按当前请求的 `record` 与 `params` 求值。
+
 
 1. `request_key` / `actor` 非空（否则 400）
 2. 动作存在（404）、智能体不能调用未暴露动作（403）
@@ -76,6 +101,7 @@ ONTO_DB=onto.db ONTO_LEDGER=onto-exec.db cargo run -p onto-api
 | 方法 | 路径 | 说明 | 返回 |
 | --- | --- | --- | --- |
 | POST | `/api/ontologies/{id}/actions/{aid}/execute` | 请求体 `{record_id, params?, request_key, actor, as_agent?}` | 首次执行 201 `{outcome:"done", idempotent:false, receipt}`；重放 200 `idempotent:true`；待审批 202 `{outcome:"awaiting_approval", approval}` |
+| POST | `/api/ontologies/{id}/actions/{aid}/execute-batch` | 请求体 `{actor, as_agent?, items:[{record_id, params?, request_key}]}`；单次最多 100 条、批内请求编号不可重复 | 200 `{action_id,total,succeeded,awaiting_approval,failed,idempotent,results[]}`；信封错误 400/403/404/428 |
 | GET | `/api/ontologies/{id}/receipts` | 执行账本 | `{count, receipts[]}` |
 | POST | `/api/ontologies/{id}/receipts/{key}/compensate` | 请求体 `{reason}` | `{already_compensated, receipt}` |
 | GET | `/api/ontologies/{id}/approvals` | 审批列表，待审批排前 | `{count, approvals[]}` |
@@ -88,7 +114,7 @@ ONTO_DB=onto.db ONTO_LEDGER=onto-exec.db cargo run -p onto-api
 
 | 状态码 | `code` |
 | --- | --- |
-| 400 | `REQUEST_KEY_REQUIRED`、`ACTOR_REQUIRED` |
+| 400 | `REQUEST_KEY_REQUIRED`、`ACTOR_REQUIRED`、`RECORD_ID_REQUIRED`、`BATCH_EMPTY`、`BATCH_TOO_LARGE`、`DUPLICATE_REQUEST_KEY` |
 | 403 | `ACTION_NOT_EXPOSED`、`NOT_AN_APPROVER` |
 | 404 | `ACTION_NOT_FOUND`、`RECORD_NOT_FOUND`、`RECEIPT_NOT_FOUND`、`APPROVAL_NOT_FOUND` |
 | 409 | `IDEMPOTENCY_KEY_REUSED`、`REQUEST_KEY_COMPENSATED`、`RECORD_LOCKED`、`COMPENSATION_CONFLICT`、`RECEIPT_NOT_COMPENSABLE`、`APPROVAL_ALREADY_DECIDED`、`UNIQUE_VIOLATION` / 其他存储冲突码 |
@@ -96,7 +122,20 @@ ONTO_DB=onto.db ONTO_LEDGER=onto-exec.db cargo run -p onto-api
 | 428 | `ACTION_CONFIRMATION_REQUIRED`（文案明确「未执行任何写入，请不要换用其他工具绕过」） |
 | 500 | `LEDGER_ERROR`、`BACKEND_ERROR` |
 
+保存本体时的表达式/函数校验以 422 `VALIDATION_FAILED` 返回，`issues` 里的 `code` 有：`invalid_condition_expression`、`invalid_assignment_expression`、`invalid_approval_expression`、`invalid_function_expression`、`invalid_expression_identifier`、`unknown_function`、`function_arity_mismatch`、`recursive_function`；函数结构问题由 `onto-core` 报 `duplicate_function_id`、`duplicate_function_name`、`invalid_function_name`、`function_without_expression`、`duplicate_function_param` 等。
+
+
+## 批量执行语义
+
+- **信封级拒绝**（在动任何一条之前整批返回，无写入）：`actor` 为空 400 `ACTOR_REQUIRED`；`items` 为空 400 `BATCH_EMPTY`；超过 100 条 400 `BATCH_TOO_LARGE`；动作不存在 404 `ACTION_NOT_FOUND`；智能体调未暴露动作 403 `ACTION_NOT_EXPOSED`；智能体调需确认动作 428 `ACTION_CONFIRMATION_REQUIRED`；某条 `record_id` 为空 400 `RECORD_ID_REQUIRED`；某条 `request_key` 为空 400 `REQUEST_KEY_REQUIRED`；批内请求编号重复 400 `DUPLICATE_REQUEST_KEY`
+- **通过信封校验后逐条执行**：每条调用与单条接口相同的 `execute`，各自带幂等、AI 治理、前置条件、审批与回执；某条业务失败（422 参数/条件、404 记录不存在、409 记录被锁/幂等冲突等）只记在该条 `results[i].error`，其余条目继续执行
+- **不保证跨条原子性**：批量不是事务，前面成功的条目不会因后面失败而回滚；每条 `ok=true` 的 `status` 与单条接口一致（201 首次、200 重放、202 待审批），`idempotent` 统计重放条数（含待审批重放）
+- 同一批里前一条命中审批会锁住对应记录，同批后面针对**同一记录**的条目会得到 409 `RECORD_LOCKED`；需要并发改同一记录时请拆批或等审批结束
+- 批量重放同一批请求：已完成条目幂等 200，待审批条目拿回同一张审批单，不重复写入
+
 ## 真实请求实测（2026-12-17）
+
+### 阶段一：动作执行、审批与补偿（35 步）
 
 服务：`target/debug/onto-api`，`ONTO_DB=/tmp/onto-exec-verify.db ONTO_LEDGER=/tmp/onto-exec-ledger.db ONTO_ADDR=127.0.0.1:18788`。35 步原始请求与响应在 `evidence/onto-exec-flow.json`，重启后的读取在 `evidence/onto-exec-restart.json`。
 
@@ -142,9 +181,40 @@ ONTO_DB=onto.db ONTO_LEDGER=onto-exec.db cargo run -p onto-api
 
 自动化测试：`onto-exec` 8 个执行测试（幂等重放/换参冲突、前置条件不落回执、参数校验、AI 治理、失败回执与重试计数、审批锁与批准写回、驳回解锁、补偿冲突与倒序补偿、表达式语法校验）与 7 个表达式测试；`onto-api` 新增 5 个 HTTP 动作测试（保存拦语法错误、执行重放冲突与 428、审批锁与批准、驳回解锁与删记录拦截、补偿与冲突），既有 6 个接口测试同步改为注入执行器。
 
+### 阶段二：函数库与批量执行（31 步）
+
+服务：`target/debug/onto-api`，`ONTO_DB=/tmp/onto-s2-verify.db ONTO_LEDGER=/tmp/onto-s2-ledger.db ONTO_ADDR=127.0.0.1:18789`。31 步原始请求响应在 `evidence/onto-exec-stage2-flow.json`，重启核对在 `evidence/onto-exec-stage2-restart.json`。
+
+本体：`order`（同阶段一字段），`functions` 里 `isBigShift(from_date, to_date) = daysBetween(params.from_date, params.to_date) > 14`、`noteFor(to_date) = "改期至 " + params.to_date`；`change_date` 的 `note` 赋值调用 `noteFor`，`request_extension` 的审批条件调用 `isBigShift`。初始 SO-1 / SO-2 / SO-3 承诺日 2027-01-10。
+
+| 步骤 | 请求 | 返回 |
+| --- | --- | --- |
+| 1 | 保存函数体语法错误 `daysBetween(` | 422 `VALIDATION_FAILED`，issue `invalid_function_expression` |
+| 2 | 保存动作调用 `noSuchFn(...)` | 422，issue `unknown_function` |
+| 3 | 保存自递归函数 `isBigShift(...)` | 422，issue `recursive_function` |
+| 4 | 校验失败后读本体 | 404（未落库） |
+| 5-6 | 保存合法本体、读回 | 200，函数 2 个，审批条件为 `isBigShift(record.promised_date, params.new_date)` |
+| 7-9 | 建 SO-1 / SO-2 / SO-3，关闭 SO-3 | 201 ×3、200 |
+| 10 | 批量 `change_date`：SO-1（HB1）、SO-3（HB3）、missing（HB4） | 200；汇总 `total=3 succeeded=1 failed=2 awaiting_approval=0 idempotent=0`；首条 201 且回执 `after.note="改期至 2027-01-20"`；第二条 422 `PRECONDITION_FAILED`；第三条 404 `RECORD_NOT_FOUND` |
+| 11 | 读 SO-1 / SO-3 | SO-1 承诺日 2027-01-20、原因「批量改期」、`note` 由函数生成；SO-3 仍 2027-01-10 且无 `note` |
+| 12 | 重放同一批 | 200；`succeeded=1 failed=2 idempotent=1`；首条 200 `outcome.idempotent=true` |
+| 13-16 | 批内重复请求编号、空 `items`、101 条、智能体批量调需确认动作 | 400 `DUPLICATE_REQUEST_KEY` / 400 `BATCH_EMPTY` / 400 `BATCH_TOO_LARGE` / 428 `ACTION_CONFIRMATION_REQUIRED`（文案含「不要换用其他工具绕过」）；每次后读 SO-2 均未变 |
+| 17 | 批量 `request_extension`：SO-1 延到 2027-03-01（HE1）、SO-2 延到 2027-01-21（HE2） | 200；`awaiting_approval=1 succeeded=1 failed=0`；首条 202 待审批（审批条件走 `isBigShift`），次条 201 直接写 |
+| 18 | 重放同一批延期 | `awaiting_approval=1 succeeded=1 idempotent=2`；待审批拿回同一张审批单 id，审批列表仍 1 张 |
+| 19-20 | 读 SO-1 / SO-2 | SO-1 仍 2027-01-20、`requested_date` 为空；SO-2 已写 2027-01-21、「小改」 |
+| 21 | 审批期间 PATCH SO-1 | 409 `RECORD_LOCKED` |
+| 22 | `delivery_head` 批准 HE1 | 200，审批 `approved`，回执 `approved_by=delivery_head` |
+| 23 | 读 SO-1 | 承诺日 2027-03-01、申请日 2027-03-01、原因「大批量」 |
+| 24-25 | 回执账本、审批列表 | 回执 3 条均 `succeeded`（其中 1 条 `via_approval`）；审批 1 条 `approved` |
+
+持久化：停进程用同一 `ONTO_DB` 与 `ONTO_LEDGER` 重启，函数 2 个仍在、回执 3 条均 `succeeded`、审批 1 条 `approved`、记录 3 条（SO-1 2027-03-01、SO-2 2027-01-21、SO-3 closed），核对脚本输出 `restart ok: receipts 3 approvals 1 records 3 functions 2`。
+
+自动化测试：`onto-core` 18 个单元测试（含函数结构校验、函数变更破坏性差异与影响面）；`onto-exec` 11 个执行测试（新增函数库静态校验、函数在条件/赋值中的执行、批量部分失败/重放/信封拒绝）与 9 个表达式测试（新增自定义函数调用/嵌套/递归兜底、根标识符与调用提取）；`onto-api` 7 个动作测试（新增函数库保存校验拦截、批量执行 HTTP 全流程）与 6 个既有接口测试。
+
 ## 这一版没做的事
 
-- 没有函数库（自定义可复用函数定义）、没有批量执行调度与执行中心页面；动作只支持「表达式赋值」一种类型，没有外部 HTTP 调用与补偿重试队列
+- 没有执行中心页面、批量定时调度与跨条事务；动作只支持「表达式赋值」一种类型，没有外部 HTTP 调用与补偿重试队列；批量单次上限 100 条且只有逐条 `request_key`（没有整批级幂等键与统一回滚）
+- 函数库没有默认参数/可变参数/函数级版本号；函数只能读参数与 `today`，不能直接读 `record`
 - `external_ref` 保留字段但未接入真实外部系统，回执里为空
 - 审批人是一个字符串清单，没有接组织/岗位解析；审批通过后也没有多级会签与超时升级
 - 审批依据的是申请时快照的 `after`，记录在锁定期被数据库外直接改写时，批准会用旧快照覆盖（`onto-api` 之外直连存储不受锁约束）

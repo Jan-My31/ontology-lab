@@ -10,24 +10,25 @@
 pub mod expr;
 pub mod ledger;
 
-use expr::{EvalContext, check_syntax, truthy, values_equal};
+use expr::{EvalContext, truthy, values_equal};
 use ledger::{
     ApprovalRequest, ApprovalStatus, Ledger, LedgerError, Receipt, ReceiptStatus, new_id, now_iso,
     today_iso,
 };
-use onto_core::{ActionDef, Issue, Ontology, Severity, check_properties};
+use onto_core::{ActionDef, FunctionDef, Issue, Ontology, Severity, check_properties};
 use onto_store::{Backend, StoreError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// 执行层错误：带 HTTP 语义的状态码、稳定错误码、可读文案与可选 issues。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExecError {
     pub status: u16,
     pub code: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub issues: Vec<Issue>,
 }
 
@@ -129,6 +130,51 @@ pub struct ApprovalResult {
     pub receipt: Receipt,
 }
 
+/// 单次批量执行最多处理的条目数。
+pub const MAX_BATCH_ITEMS: usize = 100;
+
+/// 批量执行里的单条请求。
+pub struct BatchItem<'a> {
+    pub record_id: &'a str,
+    pub params: &'a Map<String, Value>,
+    pub request_key: &'a str,
+}
+
+/// 批量执行请求：同一动作作用于多条记录，每条自带幂等请求编号。
+pub struct BatchRequest<'a> {
+    pub action_id: &'a str,
+    pub actor: &'a str,
+    pub as_agent: bool,
+    pub items: &'a [BatchItem<'a>],
+}
+
+/// 批量执行里每一条的结果：成功时带 `outcome`，失败时带 `error`。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BatchItemResult {
+    pub index: usize,
+    pub record_id: String,
+    pub request_key: String,
+    pub ok: bool,
+    /// 与单条接口一致的 HTTP 语义状态：201 首次执行、200 重放、202 待审批、其余为错误状态。
+    pub status: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<ExecOutcome>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<ExecError>,
+}
+
+/// 批量执行汇总。逐条独立执行，**不是**跨条事务：失败的条目不影响已成功的条目。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BatchResult {
+    pub action_id: String,
+    pub total: usize,
+    pub succeeded: usize,
+    pub awaiting_approval: usize,
+    pub failed: usize,
+    pub idempotent: usize,
+    pub results: Vec<BatchItemResult>,
+}
+
 /// 动作执行器：持有账本连接，存储通过参数传入。
 pub struct Executor {
     ledger: Ledger,
@@ -143,39 +189,98 @@ impl Executor {
         &self.ledger
     }
 
-    /// 校验动作里的表达式语法（结构校验在 `onto-core::validate`）。
-    pub fn validate_actions(onto: &Ontology) -> Vec<Issue> {
+    /// 校验动作与函数库里的表达式：
+    /// 语法、根标识符（动作可用 `record` / `params` / `today`；函数体只能用 `params` / `today`）、
+    /// 调用名是否存在（内置或函数库）、用户函数实参个数、函数调用是否成环。
+    /// 结构校验（重名、赋值目标等）在 `onto-core::validate`。
+    pub fn validate_expressions(onto: &Ontology) -> Vec<Issue> {
+        const BUILTINS: [&str; 4] = ["today", "daysBetween", "len", "coalesce"];
+        let functions: BTreeMap<&str, &FunctionDef> = onto
+            .functions
+            .iter()
+            .map(|f| (f.name.as_str(), f))
+            .collect();
         let mut issues = Vec::new();
-        for action in &onto.actions {
-            if let Some(cond) = action.condition.as_deref()
-                && let Err(e) = check_syntax(cond)
-            {
-                issues.push(Issue {
-                    severity: Severity::Error,
-                    code: "invalid_condition_expression".into(),
-                    path: format!("action:{}.condition", action.id),
-                    message: format!("前置条件表达式无法解析：{e}"),
-                });
+        let mut call_graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+        for f in &onto.functions {
+            let path = format!("function:{}", f.id);
+            match expr::parse(&f.expression) {
+                Ok(parsed) => {
+                    let called = check_expression(
+                        &parsed,
+                        &path,
+                        &["params", "today"],
+                        &BUILTINS,
+                        &functions,
+                        &mut issues,
+                    );
+                    call_graph.entry(f.name.clone()).or_default().extend(called);
+                }
+                Err(e) => issues.push(expr_issue(
+                    "invalid_function_expression",
+                    path,
+                    format!("函数体表达式无法解析：{e}"),
+                )),
             }
-            for f in &action.assignments {
-                if let Err(e) = check_syntax(&f.expression) {
-                    issues.push(Issue {
-                        severity: Severity::Error,
-                        code: "invalid_assignment_expression".into(),
-                        path: format!("action:{}.assignment:{}", action.id, f.property),
-                        message: format!("赋值表达式无法解析：{e}"),
-                    });
+        }
+
+        // 函数调用成环（含直接/间接递归）：保存时拦截，运行时另有深度兜底
+        let mut state: BTreeMap<String, u8> = BTreeMap::new();
+        for name in onto.functions.iter().map(|f| f.name.as_str()) {
+            if state.get(name).copied().unwrap_or(0) == 0 {
+                let mut stack = Vec::new();
+                if let Some(cycle) = visit_function(name, &call_graph, &mut state, &mut stack) {
+                    let first_id = onto
+                        .function_by_name(&cycle[0])
+                        .map(|f| f.id.clone())
+                        .unwrap_or_else(|| cycle[0].clone());
+                    issues.push(expr_issue(
+                        "recursive_function",
+                        format!("function:{first_id}"),
+                        format!("函数调用成环：{}", cycle.join(" -> ")),
+                    ));
+                    break;
                 }
             }
-            if let Some(ap) = &action.approval
-                && let Err(e) = check_syntax(&ap.when)
-            {
-                issues.push(Issue {
-                    severity: Severity::Error,
-                    code: "invalid_approval_expression".into(),
-                    path: format!("action:{}.approval.when", action.id),
-                    message: format!("审批触发条件无法解析：{e}"),
-                });
+        }
+
+        for action in &onto.actions {
+            if let Some(cond) = action.condition.as_deref() {
+                check_expression_source(
+                    cond,
+                    &format!("action:{}.condition", action.id),
+                    "invalid_condition_expression",
+                    "前置条件",
+                    &["record", "params", "today"],
+                    &BUILTINS,
+                    &functions,
+                    &mut issues,
+                );
+            }
+            for f in &action.assignments {
+                check_expression_source(
+                    &f.expression,
+                    &format!("action:{}.assignment:{}", action.id, f.property),
+                    "invalid_assignment_expression",
+                    "赋值",
+                    &["record", "params", "today"],
+                    &BUILTINS,
+                    &functions,
+                    &mut issues,
+                );
+            }
+            if let Some(ap) = &action.approval {
+                check_expression_source(
+                    &ap.when,
+                    &format!("action:{}.approval.when", action.id),
+                    "invalid_approval_expression",
+                    "审批触发",
+                    &["record", "params", "today"],
+                    &BUILTINS,
+                    &functions,
+                    &mut issues,
+                );
             }
         }
         issues
@@ -259,6 +364,7 @@ impl Executor {
             record: &record.data,
             params: req.params,
             today: &today,
+            functions: &onto.functions,
         };
         if req.as_agent && action.ai.requires_confirmation {
             return Err(ExecError::new(
@@ -480,6 +586,168 @@ impl Executor {
                 Err(ee)
             }
         }
+    }
+
+    /// 批量执行同一动作的多条请求。
+    ///
+    /// 信封级问题（actor 为空、items 为空/超上限、动作不存在/未暴露给智能体、批量内请求编号重复）
+    /// 在动任何一条之前整批拒绝；通过后逐条调用 [`Executor::execute`]，单条业务错误
+    /// （记录不存在、对象类型不符、参数校验失败、前置条件不满足、记录被锁等）只记在该条结果里，
+    /// 其余条目继续执行。每条的幂等、审批与回执语义与单条接口完全一致。
+    pub fn execute_batch<B: Backend + ?Sized>(
+        &self,
+        store: &B,
+        onto: &Ontology,
+        req: &BatchRequest<'_>,
+    ) -> Result<BatchResult, ExecError> {
+        if req.actor.trim().is_empty() {
+            return Err(ExecError::new(
+                400,
+                "ACTOR_REQUIRED",
+                "批量执行必须说明调用方 actor",
+            ));
+        }
+        if req.items.is_empty() {
+            return Err(ExecError::new(
+                400,
+                "BATCH_EMPTY",
+                "批量执行至少要有 1 条请求",
+            ));
+        }
+        if req.items.len() > MAX_BATCH_ITEMS {
+            return Err(ExecError::new(
+                400,
+                "BATCH_TOO_LARGE",
+                format!(
+                    "批量执行最多 {MAX_BATCH_ITEMS} 条，收到 {} 条",
+                    req.items.len()
+                ),
+            ));
+        }
+        let Some(action) = onto.action(req.action_id) else {
+            return Err(ExecError::new(
+                404,
+                "ACTION_NOT_FOUND",
+                format!("动作 {} 不存在", req.action_id),
+            ));
+        };
+        if req.as_agent && !action.ai.exposed {
+            return Err(ExecError::new(
+                403,
+                "ACTION_NOT_EXPOSED",
+                format!("动作 {} 未暴露给智能体", action.id),
+            ));
+        }
+        if req.as_agent && action.ai.requires_confirmation {
+            return Err(ExecError::new(
+                428,
+                "ACTION_CONFIRMATION_REQUIRED",
+                format!(
+                    "动作 {}（{}）声明 ai.requires_confirmation，需要人工确认；未执行任何写入，请不要换用其他工具绕过。",
+                    action.id,
+                    label_of(action)
+                ),
+            ));
+        }
+        let mut seen_keys: BTreeSet<&str> = BTreeSet::new();
+        for (index, item) in req.items.iter().enumerate() {
+            if item.record_id.trim().is_empty() {
+                return Err(ExecError::new(
+                    400,
+                    "RECORD_ID_REQUIRED",
+                    format!("第 {index} 条缺少 record_id"),
+                ));
+            }
+            if item.request_key.trim().is_empty() {
+                return Err(ExecError::new(
+                    400,
+                    "REQUEST_KEY_REQUIRED",
+                    format!("第 {index} 条缺少非空的请求编号 request_key"),
+                ));
+            }
+            if !seen_keys.insert(item.request_key) {
+                return Err(ExecError::new(
+                    400,
+                    "DUPLICATE_REQUEST_KEY",
+                    format!("批量内请求编号 {} 重复（第 {index} 条）", item.request_key),
+                ));
+            }
+        }
+
+        let mut results = Vec::with_capacity(req.items.len());
+        let mut succeeded = 0usize;
+        let mut awaiting_approval = 0usize;
+        let mut failed = 0usize;
+        let mut idempotent = 0usize;
+        for (index, item) in req.items.iter().enumerate() {
+            let outcome = self.execute(
+                store,
+                onto,
+                &ExecuteRequest {
+                    action_id: req.action_id,
+                    record_id: item.record_id,
+                    params: item.params,
+                    request_key: item.request_key,
+                    actor: req.actor,
+                    as_agent: req.as_agent,
+                },
+            );
+            match outcome {
+                Ok(out) => {
+                    let status = match &out {
+                        ExecOutcome::Done {
+                            idempotent: false, ..
+                        } => 201,
+                        ExecOutcome::Done {
+                            idempotent: true, ..
+                        } => 200,
+                        ExecOutcome::AwaitingApproval { .. } => 202,
+                    };
+                    let is_replay = match &out {
+                        ExecOutcome::Done { idempotent, .. }
+                        | ExecOutcome::AwaitingApproval { idempotent, .. } => *idempotent,
+                    };
+                    if is_replay {
+                        idempotent += 1;
+                    }
+                    match &out {
+                        ExecOutcome::Done { .. } => succeeded += 1,
+                        ExecOutcome::AwaitingApproval { .. } => awaiting_approval += 1,
+                    }
+                    results.push(BatchItemResult {
+                        index,
+                        record_id: item.record_id.to_string(),
+                        request_key: item.request_key.to_string(),
+                        ok: true,
+                        status,
+                        outcome: Some(out),
+                        error: None,
+                    });
+                }
+                Err(err) => {
+                    failed += 1;
+                    let status = err.status;
+                    results.push(BatchItemResult {
+                        index,
+                        record_id: item.record_id.to_string(),
+                        request_key: item.request_key.to_string(),
+                        ok: false,
+                        status,
+                        outcome: None,
+                        error: Some(err),
+                    });
+                }
+            }
+        }
+        Ok(BatchResult {
+            action_id: req.action_id.to_string(),
+            total: req.items.len(),
+            succeeded,
+            awaiting_approval,
+            failed,
+            idempotent,
+            results,
+        })
     }
 
     /// 按请求编号补偿：把被赋值字段恢复为改前值。
@@ -710,6 +978,121 @@ impl Executor {
             .list_approvals(ontology_id)
             .map_err(ExecError::from_ledger)
     }
+}
+
+fn expr_issue(code: &str, path: String, message: impl Into<String>) -> Issue {
+    Issue {
+        severity: Severity::Error,
+        code: code.to_string(),
+        path,
+        message: message.into(),
+    }
+}
+
+/// 解析并检查一段表达式；语法错误用调用方给定的稳定错误码。
+#[allow(clippy::too_many_arguments)]
+fn check_expression_source(
+    src: &str,
+    path: &str,
+    syntax_code: &str,
+    label: &str,
+    allowed_roots: &[&str],
+    builtins: &[&str],
+    functions: &BTreeMap<&str, &FunctionDef>,
+    issues: &mut Vec<Issue>,
+) {
+    match expr::parse(src) {
+        Ok(parsed) => {
+            check_expression(&parsed, path, allowed_roots, builtins, functions, issues);
+        }
+        Err(e) => issues.push(expr_issue(
+            syntax_code,
+            path.to_string(),
+            format!("{label}表达式无法解析：{e}"),
+        )),
+    }
+}
+
+/// 检查根标识符与函数调用；返回本次用到的用户函数名（供调用图使用）。
+fn check_expression(
+    parsed: &expr::Expr,
+    path: &str,
+    allowed_roots: &[&str],
+    builtins: &[&str],
+    functions: &BTreeMap<&str, &FunctionDef>,
+    issues: &mut Vec<Issue>,
+) -> Vec<String> {
+    for root in parsed.root_identifiers() {
+        if !allowed_roots.contains(&root.as_str()) {
+            issues.push(expr_issue(
+                "invalid_expression_identifier",
+                path.to_string(),
+                format!(
+                    "表达式里不能使用标识符 {root}；这里只允许 {}",
+                    allowed_roots.join(" / ")
+                ),
+            ));
+        }
+    }
+    let mut called_user = Vec::new();
+    for (name, argc) in parsed.calls() {
+        if builtins.contains(&name.as_str()) {
+            continue;
+        }
+        match functions.get(name.as_str()) {
+            Some(f) => {
+                called_user.push(name.clone());
+                if f.params.len() != argc {
+                    issues.push(expr_issue(
+                        "function_arity_mismatch",
+                        path.to_string(),
+                        format!(
+                            "调用函数 {name} 需要 {} 个参数，实际传了 {argc} 个",
+                            f.params.len()
+                        ),
+                    ));
+                }
+            }
+            None => issues.push(expr_issue(
+                "unknown_function",
+                path.to_string(),
+                format!("调用了未定义的函数 {name}"),
+            )),
+        }
+    }
+    called_user
+}
+
+/// 三色 DFS：返回成环路径（如 `a -> b -> a`），没有环返回 None。
+fn visit_function(
+    name: &str,
+    graph: &BTreeMap<String, BTreeSet<String>>,
+    state: &mut BTreeMap<String, u8>,
+    stack: &mut Vec<String>,
+) -> Option<Vec<String>> {
+    state.insert(name.to_string(), 1);
+    stack.push(name.to_string());
+    if let Some(nexts) = graph.get(name) {
+        for next in nexts {
+            match state.get(next.as_str()).copied().unwrap_or(0) {
+                1 => {
+                    let pos = stack.iter().position(|x| x == next).unwrap_or(0);
+                    let mut cycle = stack[pos..].to_vec();
+                    cycle.push(next.clone());
+                    return Some(cycle);
+                }
+                0 => {
+                    if let Some(cycle) = visit_function(next, graph, state, stack) {
+                        return Some(cycle);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    stack.pop();
+    state.insert(name.to_string(), 2);
+    None
 }
 
 fn approval_status_text(s: ApprovalStatus) -> &'static str {
