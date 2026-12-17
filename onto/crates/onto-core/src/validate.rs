@@ -338,12 +338,39 @@ pub fn validate(onto: &Ontology) -> Vec<Issue> {
                     "审批策略没有写触发条件",
                 ));
             }
-            if ap.approvers.is_empty() {
-                issues.push(Issue::error(
-                    "approval_without_approvers",
-                    format!("{path}.approval.approvers"),
-                    "审批策略没有指定审批主体",
-                ));
+            if ap.stages.is_empty() {
+                if ap.approvers.is_empty() {
+                    issues.push(Issue::error(
+                        "approval_without_approvers",
+                        format!("{path}.approval.approvers"),
+                        "审批策略没有指定审批主体",
+                    ));
+                }
+            } else {
+                for (i, stage) in ap.stages.iter().enumerate() {
+                    let spath = format!("{path}.approval.stages[{i}]");
+                    if stage.approvers.is_empty() {
+                        issues.push(Issue::error(
+                            "approval_stage_without_approvers",
+                            &spath,
+                            format!("第 {} 级审批没有指定审批主体", i + 1),
+                        ));
+                    }
+                    if stage.timeout_seconds == Some(0) {
+                        issues.push(Issue::error(
+                            "invalid_approval_timeout",
+                            &spath,
+                            "审批超时秒数必须大于 0",
+                        ));
+                    }
+                    if stage.timeout_seconds.is_some() && stage.escalate_to.is_empty() {
+                        issues.push(Issue::error(
+                            "approval_escalation_empty",
+                            &spath,
+                            "配置超时升级时必须给出 escalate_to 审批人",
+                        ));
+                    }
+                }
             }
         }
     }

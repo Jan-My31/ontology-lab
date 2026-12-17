@@ -10,3 +10,7 @@ description = "组织、角色与权限（RBAC）：独立 SQLite 存储、权�
 serde.workspace = true
 serde_json.workspace = true
 rusqlite.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+hex.workspace = true
+getrandom.workspace = true

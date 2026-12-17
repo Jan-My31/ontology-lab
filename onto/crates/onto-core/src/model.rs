@@ -235,6 +235,23 @@ pub struct AiGovernance {
     pub requires_confirmation: bool,
 }
 
+/// 单级审批：本级任一审批人通过即进入下一级；超时后追加升级审批人。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ApprovalStage {
+    /// 级名（可空），仅展示/文案。
+    #[serde(default)]
+    pub name: String,
+    /// 本级有权表决的主体。
+    #[serde(default)]
+    pub approvers: Vec<String>,
+    /// 进入本级多少秒后视为超时并追加 escalate_to；None 不升级。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+    /// 超时后追加的可表决主体。
+    #[serde(default)]
+    pub escalate_to: Vec<String>,
+}
+
 /// 审批策略。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ApprovalPolicy {
@@ -243,6 +260,9 @@ pub struct ApprovalPolicy {
     /// 有权批准/驳回的主体（如岗位 id）。
     #[serde(default)]
     pub approvers: Vec<String>,
+    /// 多级会签（按顺序逐级批准）；非空时覆盖 `approvers`。
+    #[serde(default)]
+    pub stages: Vec<ApprovalStage>,
 }
 
 impl Ontology {

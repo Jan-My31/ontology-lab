@@ -3,6 +3,7 @@
 //! 账本独立于本体存储：`onto-store` 只管对象与关系，这里管「谁在什么时候用什么请求编号
 //! 调了什么动作、写前写后值、失败原因、审批人」。
 
+use onto_core::ApprovalStage;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -115,6 +116,18 @@ impl ApprovalStatus {
     }
 }
 
+/// 一次表决记录。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApprovalDecision {
+    /// 表决时所在级（0 起）。
+    pub stage: usize,
+    pub approver: String,
+    pub approved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub at: String,
+}
+
 /// 审批请求：申请时拍下的改前/改后快照与审批主体。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApprovalRequest {
@@ -137,11 +150,28 @@ pub struct ApprovalRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_reason: Option<String>,
     pub created_at: String,
+    /// 生效的审批阶段快照（至少 1 级；单级 `approvers` 也会归一化为 1 级）。
+    #[serde(default)]
+    pub stages: Vec<ApprovalStage>,
+    /// 当前待表决级（0 起）。
+    #[serde(default)]
+    pub current_stage: usize,
+    /// 已发生的表决（按时间顺序）。
+    #[serde(default)]
+    pub decisions: Vec<ApprovalDecision>,
+    /// 当前级开始时间（UTC ISO）。
+    #[serde(default)]
+    pub stage_started_at: String,
+    /// 当前级是否因超时升级过。
+    #[serde(default)]
+    pub escalated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalated_at: Option<String>,
 }
 
 const RECEIPT_COLS: &str = "request_key, ontology_id, action_id, object_type, record_id, actor, params, fingerprint, status, before, after, error_code, error_message, external_ref, attempts, via_approval, approved_by, created_at, updated_at, compensated_at, compensation_reason";
 
-const APPROVAL_COLS: &str = "id, request_key, ontology_id, action_id, object_type, record_id, actor, params, before, after, approvers, status, decided_by, decided_at, decision_reason, created_at";
+const APPROVAL_COLS: &str = "id, request_key, ontology_id, action_id, object_type, record_id, actor, params, before, after, approvers, status, decided_by, decided_at, decision_reason, created_at, stages, current_stage, decisions, stage_started_at, escalated, escalated_at";
 
 /// SQLite 账本（文件或 `:memory:`）。
 pub struct Ledger {
@@ -152,6 +182,7 @@ impl Ledger {
     pub fn open(path: &str) -> LResult<Self> {
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA)?;
+        migrate_approvals(&conn)?;
         Ok(Self { conn })
     }
 
@@ -234,7 +265,7 @@ impl Ledger {
     pub fn insert_approval(&self, a: &ApprovalRequest) -> LResult<()> {
         self.conn.execute(
             &format!(
-                "INSERT INTO exec_approvals ({APPROVAL_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)"
+                "INSERT INTO exec_approvals ({APPROVAL_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)"
             ),
             params![
                 a.id,
@@ -253,6 +284,12 @@ impl Ledger {
                 a.decided_at,
                 a.decision_reason,
                 a.created_at,
+                serde_json::to_string(&a.stages).unwrap_or_default(),
+                i64::try_from(a.current_stage).unwrap_or(i64::MAX),
+                serde_json::to_string(&a.decisions).unwrap_or_default(),
+                a.stage_started_at,
+                if a.escalated { 1i64 } else { 0i64 },
+                a.escalated_at,
             ],
         )?;
         Ok(())
@@ -261,13 +298,19 @@ impl Ledger {
     pub fn save_approval(&self, a: &ApprovalRequest) -> LResult<()> {
         self.conn.execute(
             "UPDATE exec_approvals SET status = ?2, decided_by = ?3, decided_at = ?4,
-             decision_reason = ?5 WHERE id = ?1",
+             decision_reason = ?5, current_stage = ?6, decisions = ?7, stage_started_at = ?8,
+             escalated = ?9, escalated_at = ?10 WHERE id = ?1",
             params![
                 a.id,
                 a.status.as_str(),
                 a.decided_by,
                 a.decided_at,
                 a.decision_reason,
+                i64::try_from(a.current_stage).unwrap_or(i64::MAX),
+                serde_json::to_string(&a.decisions).unwrap_or_default(),
+                a.stage_started_at,
+                if a.escalated { 1i64 } else { 0i64 },
+                a.escalated_at,
             ],
         )?;
         Ok(())
@@ -328,6 +371,29 @@ fn receipt_row(row: &Row<'_>) -> rusqlite::Result<Receipt> {
 }
 
 fn approval_row(row: &Row<'_>) -> rusqlite::Result<ApprovalRequest> {
+    let approvers: Vec<String> =
+        serde_json::from_str(&row.get::<_, String>(10)?).unwrap_or_default();
+    let created_at: String = row.get(15)?;
+    let mut stages: Vec<ApprovalStage> =
+        serde_json::from_str(&row.get::<_, String>(16)?).unwrap_or_default();
+    if stages.is_empty() {
+        stages.push(ApprovalStage {
+            name: String::new(),
+            approvers: approvers.clone(),
+            timeout_seconds: None,
+            escalate_to: Vec::new(),
+        });
+    }
+    let max_stage = stages.len().saturating_sub(1);
+    let raw_stage: i64 = row.get(17)?;
+    let current_stage = usize::try_from(raw_stage).unwrap_or(0).min(max_stage);
+    let decisions: Vec<ApprovalDecision> =
+        serde_json::from_str(&row.get::<_, String>(18)?).unwrap_or_default();
+    let mut stage_started_at: String = row.get(19)?;
+    if stage_started_at.is_empty() {
+        stage_started_at = created_at.clone();
+    }
+    let escalated_at: Option<String> = row.get(21)?;
     Ok(ApprovalRequest {
         id: row.get(0)?,
         request_key: row.get(1)?,
@@ -339,13 +405,48 @@ fn approval_row(row: &Row<'_>) -> rusqlite::Result<ApprovalRequest> {
         params: parse_map(row.get::<_, String>(7)?),
         before: parse_map(row.get::<_, String>(8)?),
         after: parse_map(row.get::<_, String>(9)?),
-        approvers: serde_json::from_str(&row.get::<_, String>(10)?).unwrap_or_default(),
+        approvers,
         status: ApprovalStatus::parse(&row.get::<_, String>(11)?),
         decided_by: row.get(12)?,
         decided_at: row.get(13)?,
         decision_reason: row.get(14)?,
-        created_at: row.get(15)?,
+        created_at,
+        stages,
+        current_stage,
+        decisions,
+        stage_started_at,
+        escalated: row.get::<_, i64>(20)? != 0,
+        escalated_at,
     })
+}
+
+/// 旧库补列：`exec_approvals` 增加多级会签与超时升级相关列（幂等）。
+fn migrate_approvals(conn: &Connection) -> LResult<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(exec_approvals)")?;
+    let existing: std::collections::HashSet<String> = stmt
+        .query_map(params![], |row| row.get::<_, String>(1))?
+        .collect::<Result<_, _>>()?;
+    let columns: [(&str, &str); 6] = [
+        ("stages", "TEXT NOT NULL DEFAULT '[]'"),
+        ("current_stage", "INTEGER NOT NULL DEFAULT 0"),
+        ("decisions", "TEXT NOT NULL DEFAULT '[]'"),
+        ("stage_started_at", "TEXT NOT NULL DEFAULT ''"),
+        ("escalated", "INTEGER NOT NULL DEFAULT 0"),
+        ("escalated_at", "TEXT"),
+    ];
+    for (name, ddl) in columns {
+        if !existing.contains(name) {
+            conn.execute(
+                &format!("ALTER TABLE exec_approvals ADD COLUMN {name} {ddl}"),
+                params![],
+            )?;
+        }
+    }
+    conn.execute(
+        "UPDATE exec_approvals SET stage_started_at = created_at WHERE stage_started_at = ''",
+        params![],
+    )?;
+    Ok(())
 }
 
 fn parse_map(text: String) -> Map<String, Value> {
@@ -393,7 +494,13 @@ CREATE TABLE IF NOT EXISTS exec_approvals (
   decided_by TEXT,
   decided_at TEXT,
   decision_reason TEXT,
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  stages TEXT NOT NULL DEFAULT '[]',
+  current_stage INTEGER NOT NULL DEFAULT 0,
+  decisions TEXT NOT NULL DEFAULT '[]',
+  stage_started_at TEXT NOT NULL DEFAULT '',
+  escalated INTEGER NOT NULL DEFAULT 0,
+  escalated_at TEXT
 );
 CREATE INDEX IF NOT EXISTS exec_approvals_by_record ON exec_approvals(ontology_id, record_id, status);
 "#;
@@ -412,10 +519,19 @@ pub fn new_id(prefix: &str) -> String {
 
 /// 当前 UTC 时间（秒精度，形如 `2026-12-17T12:00:00Z`）。
 pub fn now_iso() -> String {
-    let secs = SystemTime::now()
+    iso_from_secs(now_unix_secs())
+}
+
+/// 当前 Unix 时间戳（秒）。
+pub fn now_unix_secs() -> i64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+/// 把 Unix 秒格式化为 UTC `YYYY-MM-DDTHH:MM:SSZ`。
+pub fn iso_from_secs(secs: i64) -> String {
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let (year, month, day) = civil_from_days(days);
@@ -427,9 +543,56 @@ pub fn now_iso() -> String {
     )
 }
 
+/// 解析本模块格式的 UTC 时间 `YYYY-MM-DDTHH:MM:SSZ` 为 Unix 秒；非法返回 None。
+pub fn parse_iso_secs(ts: &str) -> Option<i64> {
+    let bytes = ts.as_bytes();
+    if bytes.len() != 20 || !ts.is_ascii() {
+        return None;
+    }
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || bytes[19] != b'Z'
+    {
+        return None;
+    }
+    let year: i64 = ts.get(0..4)?.parse().ok()?;
+    let month: u32 = ts.get(5..7)?.parse().ok()?;
+    let day: u32 = ts.get(8..10)?.parse().ok()?;
+    let hour: i64 = ts.get(11..13)?.parse().ok()?;
+    let minute: i64 = ts.get(14..16)?.parse().ok()?;
+    let second: i64 = ts.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=59).contains(&second)
+    {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    if civil_from_days(days) != (year, month, day) {
+        return None;
+    }
+    days.checked_mul(86_400)?
+        .checked_add(hour * 3600 + minute * 60 + second)
+}
+
 /// 当前 UTC 日期 `YYYY-MM-DD`，作为表达式的 `today`。
 pub fn today_iso() -> String {
     now_iso()[..10].to_string()
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + d as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
 }
 
 fn civil_from_days(z: i64) -> (i64, u32, u32) {

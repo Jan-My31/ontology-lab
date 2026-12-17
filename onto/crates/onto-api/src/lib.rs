@@ -7,11 +7,27 @@
 //!
 //! 组织/角色/成员与权限判定由 `onto-auth` 提供，接口在 `/api/auth/*`，独立 SQLite。
 //!
+//! 账号与会话（也在 `/api/auth/*`）：`POST /api/auth/users` 建账号、`POST /api/auth/login`
+//! 签发会话令牌（响应体 `token` 只在登录时出现一次，同时写 `Set-Cookie: onto_session=...;
+//! HttpOnly; SameSite=Lax; Max-Age=<ttl>`），后续请求用 `Authorization: Bearer <token>`
+//! 或 `onto_session` Cookie 识别身份；`GET /api/auth/me` 查看当前会话、`POST /api/auth/logout`
+//! 幂等撤销并清 Cookie、`GET /api/auth/audit` 查询审计（登录/登出/账号与组织写操作）。
+//!
+//! 是否强制鉴权由 [`ApiOptions::require_auth`] 控制（服务入口读 `ONTO_AUTH_REQUIRED`）：
+//! 为真时，业务写接口（本体、实例、关系、执行、审批、补偿）与认证管理接口要求有效会话，
+//! 执行/审批的 actor、approver 由会话推导（请求体留空取会话身份，填了别的身份返回 403
+//! `ACTOR_MISMATCH`）；读接口与 `/api/auth/check` 保持开放。登录会话有效期由
+//! [`ApiOptions::session_ttl_seconds`] 控制（`ONTO_SESSION_TTL`）。
+//!
+//! 多级会签：`POST .../approvals/{aid}/approve` 在某级通过后若还有后续审批级，返回 202 与
+//! `{"approval": ..., "pending": true}`（无 `receipt`，记录仍锁定）；最终级通过返回 200 与
+//! `{"approval": ..., "receipt": ..., "pending": false}` 并写回记录。
+//!
 //! 统一错误外壳：`{"error":{"code":"...","message":"...","issues":[...]}}`。
 
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -38,12 +54,31 @@ pub type SharedExec = Arc<Mutex<Executor>>;
 /// 共享认证存储句柄（独立 SQLite，与存储、执行器互不嵌套加锁）。
 pub type SharedAuth = Arc<Mutex<AuthStore>>;
 
-/// 路由状态：对象存储 + 动作执行器 + 认证存储。加锁顺序固定为「先执行器、后存储」；
+/// 路由级选项：是否强制鉴权与登录会话有效期。
+#[derive(Debug, Clone, Copy)]
+pub struct ApiOptions {
+    /// 为真时：业务写接口与认证管理接口要求有效会话；actor/approver 由会话推导，不能冒名。
+    pub require_auth: bool,
+    /// 登录会话有效期（秒）。
+    pub session_ttl_seconds: i64,
+}
+
+impl Default for ApiOptions {
+    fn default() -> Self {
+        Self {
+            require_auth: false,
+            session_ttl_seconds: onto_auth::DEFAULT_SESSION_TTL_SECONDS,
+        }
+    }
+}
+
+/// 路由状态：对象存储 + 动作执行器 + 认证存储 + 路由选项。加锁顺序固定为「先执行器、后存储」；
 /// auth 独立成锁，不在持有它时再锁存储/执行器，反之亦然。
 pub struct ApiState<B> {
     pub store: Shared<B>,
     pub exec: SharedExec,
     pub auth: SharedAuth,
+    pub options: ApiOptions,
 }
 
 impl<B> Clone for ApiState<B> {
@@ -52,16 +87,35 @@ impl<B> Clone for ApiState<B> {
             store: self.store.clone(),
             exec: self.exec.clone(),
             auth: self.auth.clone(),
+            options: self.options,
         }
     }
 }
 
-/// 路由表。`B` 是任意 [`Backend`] 实现，测试用内存 SQLite，生产换驱动即可。
+/// 路由表（默认 [`ApiOptions`]：不强制鉴权）。`B` 是任意 [`Backend`] 实现。
 pub fn router<B>(store: Shared<B>, exec: SharedExec, auth: SharedAuth) -> Router
 where
     B: Backend + Send + 'static,
 {
-    let state = ApiState { store, exec, auth };
+    router_with_options(store, exec, auth, ApiOptions::default())
+}
+
+/// 带选项的路由表：`B` 是任意 [`Backend`] 实现，测试用内存 SQLite，生产换驱动即可。
+pub fn router_with_options<B>(
+    store: Shared<B>,
+    exec: SharedExec,
+    auth: SharedAuth,
+    options: ApiOptions,
+) -> Router
+where
+    B: Backend + Send + 'static,
+{
+    let state = ApiState {
+        store,
+        exec,
+        auth,
+        options,
+    };
     Router::new()
         .route("/health", get(health))
         .route("/api/ontologies", get(list_ontologies))
@@ -138,11 +192,23 @@ where
                 .delete(auth_routes::remove_member),
         )
         .route("/api/auth/check", post(auth_routes::check))
+        // 账号、登录会话与审计（独立 SQLite）
+        .route(
+            "/api/auth/users",
+            get(auth_routes::list_users).post(auth_routes::create_user),
+        )
+        .route("/api/auth/login", post(auth_routes::login))
+        .route("/api/auth/me", get(auth_routes::me))
+        .route("/api/auth/logout", post(auth_routes::logout))
+        .route("/api/auth/audit", get(auth_routes::list_audit))
         .fallback(route_not_found)
         .with_state(state)
 }
 
+mod auth_guard;
 mod auth_routes;
+
+use auth_guard::{require_actor, require_session_if_enforced};
 
 // ---------- 请求体 ----------
 
@@ -327,7 +393,7 @@ pub(crate) fn body_json<T: DeserializeOwned>(
         .map_err(|rej| ApiError::new(StatusCode::BAD_REQUEST, "INVALID_JSON", rej.body_text()))
 }
 
-fn query_params<T: DeserializeOwned>(
+pub(crate) fn query_params<T: DeserializeOwned>(
     query: Result<Query<T>, QueryRejection>,
 ) -> Result<T, ApiError> {
     query
@@ -375,9 +441,11 @@ async fn get_ontology<B: Backend + Send>(
 async fn save_ontology<B: Backend + Send>(
     State(state): State<ApiState<B>>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     body: Result<Json<Ontology>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let mut onto = body_json(body)?;
+    require_session_if_enforced(&state, &headers)?;
     if onto.id.is_empty() {
         onto.id.clone_from(&id);
     } else if onto.id != id {
@@ -441,9 +509,11 @@ async fn list_records<B: Backend + Send>(
 async fn insert_record<B: Backend + Send>(
     State(state): State<ApiState<B>>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     body: Result<Json<InsertRecordBody>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Record>), ApiError> {
     let body = body_json(body)?;
+    require_session_if_enforced(&state, &headers)?;
     let store = lock(&state.store)?;
     let record = store
         .insert_record(&id, &body.object_type, &body.data, &body.provenance)
@@ -465,9 +535,11 @@ async fn get_record<B: Backend + Send>(
 async fn update_record<B: Backend + Send>(
     State(state): State<ApiState<B>>,
     Path((id, rid)): Path<(String, String)>,
+    headers: HeaderMap,
     body: Result<Json<UpdateRecordBody>, JsonRejection>,
 ) -> Result<Json<Record>, ApiError> {
     let body = body_json(body)?;
+    require_session_if_enforced(&state, &headers)?;
     let exec = lock(&state.exec)?;
     let store = lock(&state.store)?;
     exec.check_unlocked(&id, &rid)
@@ -481,7 +553,9 @@ async fn update_record<B: Backend + Send>(
 async fn delete_record<B: Backend + Send>(
     State(state): State<ApiState<B>>,
     Path((id, rid)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
+    require_session_if_enforced(&state, &headers)?;
     let exec = lock(&state.exec)?;
     let store = lock(&state.store)?;
     exec.check_unlocked(&id, &rid)
@@ -518,9 +592,11 @@ async fn get_provenance<B: Backend + Send>(
 async fn add_relation<B: Backend + Send>(
     State(state): State<ApiState<B>>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     body: Result<Json<AddRelationBody>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Relation>), ApiError> {
     let body = body_json(body)?;
+    require_session_if_enforced(&state, &headers)?;
     let store = lock(&state.store)?;
     let relation = store
         .add_relation(
@@ -573,9 +649,11 @@ async fn get_neighbors<B: Backend + Send>(
 async fn execute_action<B: Backend + Send>(
     State(state): State<ApiState<B>>,
     Path((id, aid)): Path<(String, String)>,
+    headers: HeaderMap,
     body: Result<Json<ExecuteBody>, JsonRejection>,
 ) -> Result<(StatusCode, Json<ExecOutcome>), ApiError> {
     let body = body_json(body)?;
+    let actor = require_actor(&state, &headers, &body.actor)?;
     let onto = {
         let store = lock(&state.store)?;
         store.get_ontology(&id).map_err(ApiError::from_store)?
@@ -592,7 +670,7 @@ async fn execute_action<B: Backend + Send>(
                 record_id: &body.record_id,
                 params: &body.params,
                 request_key: &body.request_key,
-                actor: &body.actor,
+                actor: &actor,
                 as_agent: body.as_agent,
             },
         )
@@ -612,9 +690,11 @@ async fn execute_action<B: Backend + Send>(
 async fn execute_batch<B: Backend + Send>(
     State(state): State<ApiState<B>>,
     Path((id, aid)): Path<(String, String)>,
+    headers: HeaderMap,
     body: Result<Json<BatchExecuteBody>, JsonRejection>,
 ) -> Result<Json<BatchResult>, ApiError> {
     let body = body_json(body)?;
+    let actor = require_actor(&state, &headers, &body.actor)?;
     let onto = {
         let store = lock(&state.store)?;
         store.get_ontology(&id).map_err(ApiError::from_store)?
@@ -637,7 +717,7 @@ async fn execute_batch<B: Backend + Send>(
             &onto,
             &BatchRequest {
                 action_id: &aid,
-                actor: &body.actor,
+                actor: &actor,
                 as_agent: body.as_agent,
                 items: &items,
             },
@@ -662,9 +742,11 @@ async fn list_receipts<B: Backend + Send>(
 async fn compensate_action<B: Backend + Send>(
     State(state): State<ApiState<B>>,
     Path((id, key)): Path<(String, String)>,
+    headers: HeaderMap,
     body: Result<Json<CompensateBody>, JsonRejection>,
 ) -> Result<Json<Compensation>, ApiError> {
     let body = body_json(body)?;
+    require_session_if_enforced(&state, &headers)?;
     let exec = lock(&state.exec)?;
     let store = lock(&state.store)?;
     store.get_ontology(&id).map_err(ApiError::from_store)?;
@@ -692,33 +774,48 @@ async fn list_approvals<B: Backend + Send>(
 async fn approve_action<B: Backend + Send>(
     State(state): State<ApiState<B>>,
     Path((id, aid)): Path<(String, String)>,
+    headers: HeaderMap,
     body: Result<Json<DecideBody>, JsonRejection>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<(StatusCode, Json<Value>), ApiError> {
     let body = body_json(body)?;
+    let approver = require_actor(&state, &headers, &body.approver)?;
     let exec = lock(&state.exec)?;
     let store = lock(&state.store)?;
     store.get_ontology(&id).map_err(ApiError::from_store)?;
     let result = exec
-        .approve(&*store, &id, &aid, &body.approver, body.note.as_deref())
+        .approve(&*store, &id, &aid, &approver, body.note.as_deref())
         .map_err(ApiError::from_exec)?;
-    Ok(Json(
-        json!({"approval": result.approval, "receipt": result.receipt}),
-    ))
+    // 中间级通过：202，只返回审批单与 pending=true（无 receipt，记录仍锁定）；
+    // 最终通过：200，带 receipt 与 pending=false。
+    let status = if result.pending {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::OK
+    };
+    let mut out = Map::new();
+    out.insert("approval".into(), json!(result.approval));
+    out.insert("pending".into(), json!(result.pending));
+    if let Some(receipt) = result.receipt {
+        out.insert("receipt".into(), json!(receipt));
+    }
+    Ok((status, Json(Value::Object(out))))
 }
 
 async fn reject_action<B: Backend + Send>(
     State(state): State<ApiState<B>>,
     Path((id, aid)): Path<(String, String)>,
+    headers: HeaderMap,
     body: Result<Json<DecideBody>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let body = body_json(body)?;
+    let approver = require_actor(&state, &headers, &body.approver)?;
     let exec = lock(&state.exec)?;
     {
         let store = lock(&state.store)?;
         store.get_ontology(&id).map_err(ApiError::from_store)?;
     }
     let approval = exec
-        .reject(&id, &aid, &body.approver, body.note.as_deref())
+        .reject(&id, &aid, &approver, body.note.as_deref())
         .map_err(ApiError::from_exec)?;
     Ok(Json(json!({"approval": approval})))
 }

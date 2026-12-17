@@ -607,12 +607,14 @@ fn approval_locks_record_and_approve_writes_receipt() {
     assert_eq!(done.approval.status, ApprovalStatus::Approved);
     assert_eq!(done.approval.decided_by.as_deref(), Some("delivery_head"));
     assert_eq!(done.approval.decision_reason.as_deref(), Some("同意"));
-    assert_eq!(
-        done.receipt.via_approval.as_deref(),
-        Some(approval.id.as_str())
-    );
-    assert_eq!(done.receipt.approved_by.as_deref(), Some("delivery_head"));
-    assert_eq!(done.receipt.status, ReceiptStatus::Succeeded);
+    assert!(!done.pending);
+    let receipt = done
+        .receipt
+        .as_ref()
+        .expect("final approval writes receipt");
+    assert_eq!(receipt.via_approval.as_deref(), Some(approval.id.as_str()));
+    assert_eq!(receipt.approved_by.as_deref(), Some("delivery_head"));
+    assert_eq!(receipt.status, ReceiptStatus::Succeeded);
     assert_eq!(env.record(&env.open)["promised_date"], "2027-02-10");
     assert_eq!(env.record(&env.open)["requested_date"], "2027-02-10");
     assert_eq!(env.record(&env.open)["change_reason"], "客户整批调整");
@@ -923,6 +925,7 @@ fn validate_expressions_checks_function_library() {
     onto.actions[1].approval = Some(onto_core::ApprovalPolicy {
         when: "isBigShift(record.promised_date)".to_string(),
         approvers: vec!["delivery_head".into()],
+        stages: vec![],
     });
     let issues = Executor::validate_expressions(&onto);
     assert!(

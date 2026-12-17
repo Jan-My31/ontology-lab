@@ -169,9 +169,9 @@ cargo check -p onto-store --features postgres,mysql,nebula --all-targets    # �
 | **本体建模**      | 把业务对象、属性、关系、接口契约和约束写进可验证的本体模型；结构验证发现遗漏，导入导出复用模型。             | `onto-core::model` / `validate`                                                                   | 已实现 |
 | **数据集成与知识构建** | 数据源连接、数据集映射、知识抽取、实体对齐、冲突处理、质量校验与来源追踪。                        | `onto-store` 血缘；`integrations/`；`onto-ingest` 未开始                                                 | 部分  |
 | **对象与知识服务**   | 对象搜索、详情、关系与图谱探索；通过 REST API、SDK、MCP 提供服务。                    | `onto-store`（实例、关系、as-of）；`onto-api`（axum REST：本体/版本差异、实例、关系、血缘、动作执行/回执/审批）；搜索索引与 MCP 未做          | 部分  |
-| **业务逻辑与执行**   | 用函数配置计算、指标、规则和 Action，支持测试、批量执行、审批和自动化，在执行中心追踪参数、状态、结果及外部回执。 | `src/actions` 动作账本与审批（ObjectStack 侧）；`onto-exec`（Rust）：函数库、动作表达式、幂等执行账本、审批锁与批准写回、原路补偿、批量执行（阶段一/二） | 部分  |
+| **业务逻辑与执行**   | 用函数配置计算、指标、规则和 Action，支持测试、批量执行、审批和自动化，在执行中心追踪参数、状态、结果及外部回执。 | `src/actions` 动作账本与审批（ObjectStack 侧）；`onto-exec`（Rust）：函数库、动作表达式、幂等执行账本、多级会签与超时升级、审批锁与批准写回、原路补偿、批量执行（阶段一/二/三） | 部分  |
 | **本体应用**      | 用同一套本体构建业务页面、看板与智能体，把对象列表、详情、表单与授权 Action 组合。                | `web/`（React 交付工作台）                                                                               | 部分  |
-| **治理与平台管理**   | 组织、角色、资源权限与敏感数据控制贯穿建模、发布与运行；变更影响可检查、运行可审计。                   | `onto-core::version`（版本与影响面）+ `onto-api` 差异接口；`onto-auth`（Rust）：组织/角色/成员/权限模式判定 + `/api/auth/*`（一期，55 步实测）；登录会话、执行强制鉴权与审计未做 | 部分  |
+| **治理与平台管理**   | 组织、角色、资源权限与敏感数据控制贯穿建模、发布与运行；变更影响可检查、运行可审计。                   | `onto-core::version`（版本与影响面）+ `onto-api` 差异接口；`onto-auth`（Rust）：组织/角色/成员/权限模式判定、用户与 PBKDF2 口令、登录会话令牌、审计日志、`ONTO_AUTH_REQUIRED` 强制鉴权 + `/api/auth/*`（一期+二期，55+45 步实测，45 步为强制鉴权模式）；角色继承、条件权限、超级管理员未做 | 部分  |
 
 ## 定义业务语义
 
@@ -229,9 +229,9 @@ cargo check -p onto-store --features postgres,mysql,nebula --all-targets    # �
 | [`docs/react-frontend.md`](docs/react-frontend.md)     | React 工作台与接口外壳说明                      |
 | [`docs/rust-port.md`](docs/rust-port.md)               | rust-anything 移植 `buildNgl` 的全过程与性能结论 |
 | [`docs/onto-api.md`](docs/onto-api.md)                 | onto-api 接口清单、错误码与 26 步真实请求实测         |
-| [`docs/onto-exec.md`](docs/onto-exec.md)               | 动作表达式、函数库、幂等账本、审批与补偿、批量执行（35+31 步实测）  |
-| [`docs/onto-auth.md`](docs/onto-auth.md)               | 组织、角色、成员与权限模式判定（55 步实测 + 重启核对） |
-| [`../运行记录.md`](../运行记录.md)                             | 逐章实测记录（第 1–21 章）                      |
+| [`docs/onto-exec.md`](docs/onto-exec.md)               | 动作表达式、函数库、幂等账本、审批与补偿、批量执行、多级会签（35+31+29 步实测）  |
+| [`docs/onto-auth.md`](docs/onto-auth.md)               | 组织、角色、权限判定、用户、登录会话、审计与强制鉴权（55+45 步实测 + 重启核对） |
+| [`../运行记录.md`](../运行记录.md)                             | 逐章实测记录（第 1–23 章）                      |
 | [`../evidence/`](../evidence/)                         | 原始请求响应与前端截屏                           |
 
 
@@ -263,8 +263,8 @@ cargo check -p onto-store --features postgres,mysql,nebula --all-targets    # �
 │   └── crates/
 │       ├── onto-core/       本体模型、结构校验、版本与影响面
 │       ├── onto-store/      Backend trait + SQLite/PostgreSQL/MySQL/NebulaGraph
-│       ├── onto-exec/       动作表达式、函数库、幂等执行账本、审批与补偿、批量执行
-│       ├── onto-auth/       组织、角色、成员与权限模式判定（独立 SQLite）
+│       ├── onto-exec/       动作表达式、函数库、幂等执行账本、审批（多级会签与超时升级）、补偿、批量执行
+│       ├── onto-auth/       组织、角色、成员、权限模式判定、用户、登录会话、审计（独立 SQLite）
 │       └── onto-api/        axum REST（本体/实例/关系/动作/审批/认证）+ 可执行入口
 ├── rust/
 │   └── build-ngl-rs/        rust-anything 移植单元（gate 通过）
@@ -285,11 +285,12 @@ cargo check -p onto-store --features postgres,mysql,nebula --all-targets    # �
 - [ ] React 前端切到 onto 新服务（依赖 `onto-auth`）
 - [x] `onto-exec` 阶段一：动作表达式、幂等执行账本、审批锁与批准写回、原路补偿
 - [x] `onto-exec` 阶段二：函数库（表达式调用与静态校验）、批量执行（逐条幂等、部分失败可观测）
-- [ ] 执行中心页面、外部调用与补偿重试队列；`onto-auth` 接入真实身份后再切 React 工作台
+- [x] `onto-exec` 阶段三：多级会签、超时升级（条件升级、任意级驳回、旧账本表自动迁移，29 步实测）
+- [ ] 执行中心页面、外部调用、补偿失败重试队列与定时升级扫描；`onto-auth` 接入真实身份后再切 React 工作台
 - [ ] `onto-ingest`：数据源、映射、抽取、实体对齐
 - [x] `onto-auth` 一期：组织、角色、成员绑定、权限模式判定 + `/api/auth/*`（55 步实测）
-- [ ] `onto-auth` 二期：登录会话与令牌、执行接口强制鉴权、审计日志、角色继承与条件权限
-- [ ] 多级会签、超时升级、补偿失败重试队列
+- [x] `onto-auth` 二期：用户与 PBKDF2 口令、登录会话与令牌（Bearer/Cookie）、`ONTO_AUTH_REQUIRED` 执行接口强制鉴权、审计日志（45 步实测）
+- [ ] `onto-auth` 三期候选：角色继承与条件权限、超级管理员与资源级管理权限、令牌刷新与多设备会话管理
 - [ ] 压测与 Schema 变更影响面分析
 
 ## 贡献

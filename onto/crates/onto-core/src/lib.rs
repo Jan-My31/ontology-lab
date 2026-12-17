@@ -14,9 +14,9 @@ pub mod validate;
 pub mod version;
 
 pub use model::{
-    ActionDef, AiGovernance, ApprovalPolicy, Cardinality, Constraint, ConstraintKind, DataType,
-    EnumDef, EnumValue, FieldAssignment, FunctionDef, ObjectType, Ontology, Property, RelationType,
-    Term,
+    ActionDef, AiGovernance, ApprovalPolicy, ApprovalStage, Cardinality, Constraint,
+    ConstraintKind, DataType, EnumDef, EnumValue, FieldAssignment, FunctionDef, ObjectType,
+    Ontology, Property, RelationType, Term,
 };
 pub use validate::{
     Issue, Severity, check_properties, validate, validate_record, validate_relation_record,
@@ -315,6 +315,7 @@ mod tests {
             a.approval = Some(crate::ApprovalPolicy {
                 when: "true".into(),
                 approvers: vec![],
+                stages: vec![],
             });
         }
         // 另一条动作挂对对象类型，但赋值目标是它没有的属性
@@ -333,6 +334,83 @@ mod tests {
         assert!(codes.contains(&"duplicate_action_param".to_string()));
         assert!(codes.contains(&"unknown_assignment_property".to_string()));
         assert!(codes.contains(&"approval_without_approvers".to_string()));
+    }
+
+    #[test]
+    fn staged_approval_is_validated() {
+        let mut onto = base();
+        action(&mut onto);
+        onto.actions[0].approval = Some(crate::ApprovalPolicy {
+            when: "true".into(),
+            approvers: vec![],
+            stages: vec![
+                crate::ApprovalStage {
+                    name: "leader".into(),
+                    approvers: vec!["lead".into()],
+                    timeout_seconds: Some(30),
+                    escalate_to: vec!["head".into()],
+                },
+                crate::ApprovalStage {
+                    name: "head".into(),
+                    approvers: vec!["head".into()],
+                    timeout_seconds: None,
+                    escalate_to: vec![],
+                },
+            ],
+        });
+        assert!(validate(&onto).is_empty());
+
+        let mut bad = onto.clone();
+        bad.actions[0].approval = Some(crate::ApprovalPolicy {
+            when: "true".into(),
+            approvers: vec![],
+            stages: vec![
+                crate::ApprovalStage {
+                    name: "empty".into(),
+                    approvers: vec![],
+                    timeout_seconds: None,
+                    escalate_to: vec![],
+                },
+                crate::ApprovalStage {
+                    name: "zero_timeout".into(),
+                    approvers: vec!["head".into()],
+                    timeout_seconds: Some(0),
+                    escalate_to: vec!["boss".into()],
+                },
+                crate::ApprovalStage {
+                    name: "no_escalation".into(),
+                    approvers: vec!["head".into()],
+                    timeout_seconds: Some(60),
+                    escalate_to: vec![],
+                },
+            ],
+        });
+        let issues = validate(&bad);
+        let find = |code: &str| {
+            issues
+                .iter()
+                .find(|i| i.code == code)
+                .unwrap_or_else(|| panic!("missing {code}: {issues:?}"))
+        };
+        let empty = find("approval_stage_without_approvers");
+        assert_eq!(empty.path, "action:change_date.approval.stages[0]");
+        assert!(empty.message.contains("第 1 级审批"));
+        let zero = find("invalid_approval_timeout");
+        assert_eq!(zero.path, "action:change_date.approval.stages[1]");
+        let no_esc = find("approval_escalation_empty");
+        assert_eq!(no_esc.path, "action:change_date.approval.stages[2]");
+        // stages 非空时不再要求顶层 approvers，也不报 approval_without_approvers
+        assert!(
+            !issues
+                .iter()
+                .any(|i| i.code == "approval_without_approvers")
+        );
+
+        // 空触发条件仍单独报错
+        let mut blank = onto.clone();
+        blank.actions[0].approval.as_mut().unwrap().when = "  ".into();
+        let codes: Vec<String> = validate(&blank).into_iter().map(|i| i.code).collect();
+        assert!(codes.contains(&"approval_without_condition".to_string()));
     }
 
     fn function<'a>(

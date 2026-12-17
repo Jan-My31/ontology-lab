@@ -1,11 +1,15 @@
 //! SQLite 存储与权限判定。
 
+use crate::password;
 use crate::*;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// 认证/授权存储：组织、角色、成员与权限判定。
+/// 登录会话默认有效期：12 小时（秒）。`login` 的 `ttl_seconds < 0` 时使用。
+pub const DEFAULT_SESSION_TTL_SECONDS: i64 = 43_200;
+
+/// 认证/授权存储：组织、角色、成员、用户、登录会话、审计日志与权限判定。
 pub struct AuthStore {
     conn: Connection,
 }
@@ -21,16 +25,21 @@ fn new_id(prefix: &str) -> String {
     format!("{prefix}_{nanos:016x}{n:04x}")
 }
 
-/// UTC 时间，形如 `2026-12-17T12:00:00Z`。不引时间库，按公历换算。
-fn now_iso() -> String {
-    let secs = SystemTime::now()
+/// 当前 Unix 时间戳（秒）。
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    iso_from_unix(secs)
+        .unwrap_or(0)
 }
 
-fn iso_from_unix(secs: i64) -> String {
+/// UTC 时间，形如 `2026-12-17T12:00:00Z`。不引时间库，按公历换算。
+fn now_iso() -> String {
+    iso_from_secs(now_unix_secs())
+}
+
+/// Unix 秒 → 固定格式 UTC 时间串 `YYYY-MM-DDTHH:MM:SSZ`（秒精度）。
+fn iso_from_secs(secs: i64) -> String {
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let (year, month, day) = civil_from_days(days);
@@ -339,6 +348,188 @@ fn fetch_membership(
     raw.map(MembershipRow::decode).transpose()
 }
 
+// ---------- 用户 / 会话 / 审计辅助 ----------
+
+const USER_COLUMNS: &str = "id, email, name, actor, created_at, updated_at";
+
+fn user_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<User> {
+    Ok(User {
+        id: row.get(0)?,
+        email: row.get(1)?,
+        name: row.get(2)?,
+        actor: row.get(3)?,
+        created_at: row.get(4)?,
+        updated_at: row.get(5)?,
+    })
+}
+
+fn invalid_email(raw: &str) -> AuthError {
+    AuthError::new(400, "INVALID_EMAIL", format!("邮箱格式不合法：{raw}"))
+}
+
+fn normalize_email(raw: &str) -> String {
+    raw.trim().to_lowercase()
+}
+
+/// 校验已归一的邮箱：非空、≤254 字符、恰含一个 `@`、本地部分与域名非空、域名含 `.`、不含空白。
+fn validate_email(normalized: &str, raw: &str) -> Result<(), AuthError> {
+    let mut parts = normalized.split('@');
+    let local = parts.next().unwrap_or("");
+    let domain = parts.next().unwrap_or("");
+    let valid = !normalized.is_empty()
+        && normalized.chars().count() <= 254
+        && !normalized.chars().any(|c| c.is_whitespace())
+        && !local.is_empty()
+        && !domain.is_empty()
+        && domain.contains('.')
+        && parts.next().is_none();
+    if !valid {
+        return Err(invalid_email(raw));
+    }
+    Ok(())
+}
+
+fn validate_password(password: &str) -> Result<(), AuthError> {
+    if (8..=128).contains(&password.chars().count()) {
+        Ok(())
+    } else {
+        Err(AuthError::new(
+            400,
+            "INVALID_PASSWORD",
+            "密码长度需为 8~128 个字符",
+        ))
+    }
+}
+
+fn normalize_user_name(raw: &str, actor: &str) -> Result<String, AuthError> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Ok(actor.to_string());
+    }
+    if name.chars().count() > 64 {
+        return Err(AuthError::new(
+            400,
+            "INVALID_USER_NAME",
+            "用户名称最长 64 个字符",
+        ));
+    }
+    Ok(name.to_string())
+}
+
+fn email_exists(conn: &Connection, email: &str) -> Result<bool, AuthError> {
+    let found = conn
+        .query_row(
+            "SELECT 1 FROM users WHERE email = ?1",
+            params![email],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(backend_err)?;
+    Ok(found.is_some())
+}
+
+fn actor_taken(conn: &Connection, actor: &str) -> Result<bool, AuthError> {
+    let found = conn
+        .query_row(
+            "SELECT 1 FROM users WHERE actor = ?1",
+            params![actor],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(backend_err)?;
+    Ok(found.is_some())
+}
+
+fn fetch_user(conn: &Connection, id: &str) -> Result<User, AuthError> {
+    let sql = format!("SELECT {USER_COLUMNS} FROM users WHERE id = ?1");
+    conn.query_row(&sql, params![id], user_from_row)
+        .optional()
+        .map_err(backend_err)?
+        .ok_or_else(|| AuthError::new(404, "USER_NOT_FOUND", format!("用户 {id} 不存在")))
+}
+
+fn fetch_user_credentials(
+    conn: &Connection,
+    email: &str,
+) -> Result<Option<(User, String)>, AuthError> {
+    let sql = format!("SELECT {USER_COLUMNS}, password_hash FROM users WHERE email = ?1");
+    conn.query_row(&sql, params![email], |row| {
+        Ok((user_from_row(row)?, row.get::<_, String>(6)?))
+    })
+    .optional()
+    .map_err(backend_err)
+}
+
+fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
+    Ok(Session {
+        id: row.get(0)?,
+        user_id: row.get(1)?,
+        actor: row.get(2)?,
+        created_at: row.get(3)?,
+        expires_at: row.get(4)?,
+        revoked_at: row.get(5)?,
+    })
+}
+
+fn invalid_session() -> AuthError {
+    AuthError::new(401, "INVALID_SESSION", "缺少或无效的会话令牌")
+}
+
+fn audit_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AuditEntry> {
+    Ok(AuditEntry {
+        id: row.get(0)?,
+        at: row.get(1)?,
+        actor: row.get(2)?,
+        action: row.get(3)?,
+        resource: row.get(4)?,
+        outcome: row.get(5)?,
+        detail: row.get(6)?,
+    })
+}
+
+fn audit_actor(actor: &str) -> String {
+    let actor = actor.trim();
+    if actor.is_empty() {
+        "anonymous".to_string()
+    } else {
+        actor.to_string()
+    }
+}
+
+/// 写入一条审计记录：`actor` 空白记 `anonymous`，`action/resource/outcome` 去首尾空白，`detail` 原样保留。
+fn insert_audit(
+    conn: &Connection,
+    actor: &str,
+    action: &str,
+    resource: &str,
+    outcome: &str,
+    detail: &str,
+) -> Result<AuditEntry, AuthError> {
+    let entry = AuditEntry {
+        id: new_id("aud"),
+        at: now_iso(),
+        actor: audit_actor(actor),
+        action: action.trim().to_string(),
+        resource: resource.trim().to_string(),
+        outcome: outcome.trim().to_string(),
+        detail: detail.to_string(),
+    };
+    conn.execute(
+        "INSERT INTO auth_audit (id, at, actor, action, resource, outcome, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            &entry.id,
+            &entry.at,
+            &entry.actor,
+            &entry.action,
+            &entry.resource,
+            &entry.outcome,
+            &entry.detail
+        ],
+    )
+    .map_err(backend_err)?;
+    Ok(entry)
+}
+
 impl AuthStore {
     /// 打开 SQLite 文件或 `:memory:`，并初始化表结构。
     pub fn open(path: &str) -> Result<Self, AuthError> {
@@ -371,7 +562,36 @@ impl AuthStore {
                  created_at TEXT NOT NULL,
                  updated_at TEXT NOT NULL,
                  PRIMARY KEY(organization_id, actor)
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS users (
+                 id TEXT PRIMARY KEY,
+                 email TEXT NOT NULL UNIQUE,
+                 name TEXT NOT NULL,
+                 actor TEXT NOT NULL UNIQUE,
+                 password_hash TEXT NOT NULL,
+                 created_at TEXT NOT NULL,
+                 updated_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS sessions (
+                 id TEXT PRIMARY KEY,
+                 token_hash TEXT NOT NULL UNIQUE,
+                 user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                 actor TEXT NOT NULL,
+                 created_at TEXT NOT NULL,
+                 expires_at TEXT NOT NULL,
+                 revoked_at TEXT
+             );
+             CREATE INDEX IF NOT EXISTS sessions_by_user ON sessions(user_id);
+             CREATE TABLE IF NOT EXISTS auth_audit (
+                 id TEXT PRIMARY KEY,
+                 at TEXT NOT NULL,
+                 actor TEXT NOT NULL,
+                 action TEXT NOT NULL,
+                 resource TEXT NOT NULL,
+                 outcome TEXT NOT NULL,
+                 detail TEXT NOT NULL DEFAULT ''
+             );
+             CREATE INDEX IF NOT EXISTS auth_audit_by_at ON auth_audit(at);",
         )
         .map_err(backend_err)?;
         Ok(Self { conn })
@@ -829,5 +1049,274 @@ impl AuthStore {
             }
         }
         Ok(matched)
+    }
+
+    // ---------- 二期：用户 ----------
+
+    /// 创建用户：邮箱归一为 trim + 小写并唯一；`actor` 唯一；密码加盐哈希入库；`name` 缺省回退 `actor`。
+    pub fn create_user(&mut self, input: NewUser) -> Result<User, AuthError> {
+        let email = normalize_email(&input.email);
+        validate_email(&email, &input.email)?;
+        validate_actor(&input.actor).map_err(|reason| invalid_actor(&reason))?;
+        validate_password(&input.password)?;
+        let name = normalize_user_name(&input.name, &input.actor)?;
+        if email_exists(&self.conn, &email)? {
+            return Err(AuthError::new(
+                409,
+                "EMAIL_EXISTS",
+                format!("邮箱已被注册：{email}"),
+            ));
+        }
+        if actor_taken(&self.conn, &input.actor)? {
+            return Err(AuthError::new(
+                409,
+                "ACTOR_TAKEN",
+                format!("actor 已被占用：{}", input.actor),
+            ));
+        }
+        let password_hash = password::hash_password(&input.password)?;
+        let id = new_id("usr");
+        let now = now_iso();
+        self.conn
+            .execute(
+                "INSERT INTO users (id, email, name, actor, password_hash, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![id, email, name, input.actor, password_hash, now, now],
+            )
+            .map_err(backend_err)?;
+        Ok(User {
+            id,
+            email,
+            name,
+            actor: input.actor,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    }
+
+    /// 按 id 取用户；不存在返回 404 `USER_NOT_FOUND`。
+    pub fn get_user(&self, id: &str) -> Result<User, AuthError> {
+        fetch_user(&self.conn, id)
+    }
+
+    /// 列出全部用户（`ORDER BY created_at, id`）。
+    pub fn list_users(&self) -> Result<Vec<User>, AuthError> {
+        let sql = format!("SELECT {USER_COLUMNS} FROM users ORDER BY created_at, id");
+        let mut stmt = self.conn.prepare(&sql).map_err(backend_err)?;
+        let rows = stmt
+            .query_map([], user_from_row)
+            .map_err(backend_err)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(backend_err)?;
+        Ok(rows)
+    }
+
+    // ---------- 二期：登录会话 ----------
+
+    /// 登录：校验邮箱与密码，签发会话令牌（明文只在返回值中出现，库中存 SHA-256 摘要）。
+    ///
+    /// `ttl_seconds < 0` 使用 [`DEFAULT_SESSION_TTL_SECONDS`]；`0` 表示立即过期（`expires_at == created_at`）。
+    /// 失败统一返回 401 `INVALID_CREDENTIALS` 并尽力写入失败审计，不区分“邮箱不存在”与“密码错误”。
+    pub fn login(
+        &mut self,
+        email: &str,
+        password: &str,
+        ttl_seconds: i64,
+    ) -> Result<LoginResult, AuthError> {
+        let email = normalize_email(email);
+        let invalid = || AuthError::new(401, "INVALID_CREDENTIALS", "邮箱或密码不正确");
+        let credentials = fetch_user_credentials(&self.conn, &email)?;
+        let user = match credentials {
+            Some((user, password_hash)) if password::verify_password(password, &password_hash) => {
+                user
+            }
+            _ => {
+                let actor = if email.is_empty() {
+                    "anonymous"
+                } else {
+                    email.as_str()
+                };
+                let _ =
+                    self.record_audit(actor, "auth.login", "session", "failed", "邮箱或密码不正确");
+                return Err(invalid());
+            }
+        };
+        let ttl = if ttl_seconds < 0 {
+            DEFAULT_SESSION_TTL_SECONDS
+        } else {
+            ttl_seconds
+        };
+        let token = password::generate_token()?;
+        let token_hash = password::hash_token(&token);
+        let now_secs = now_unix_secs();
+        let created_at = iso_from_secs(now_secs);
+        let expires_at = if ttl == 0 {
+            created_at.clone()
+        } else {
+            iso_from_secs(now_secs.saturating_add(ttl))
+        };
+        let session = Session {
+            id: new_id("ses"),
+            user_id: user.id.clone(),
+            actor: user.actor.clone(),
+            created_at,
+            expires_at,
+            revoked_at: None,
+        };
+        self.conn
+            .execute(
+                "INSERT INTO sessions (id, token_hash, user_id, actor, created_at, expires_at, revoked_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+                params![
+                    session.id,
+                    token_hash,
+                    session.user_id,
+                    session.actor,
+                    session.created_at,
+                    session.expires_at
+                ],
+            )
+            .map_err(backend_err)?;
+        let resource = format!("session:{}", session.id);
+        let detail = format!("email={email}");
+        let _ = self.record_audit(&session.actor, "auth.login", &resource, "ok", &detail);
+        Ok(LoginResult {
+            token,
+            session,
+            user,
+        })
+    }
+
+    /// 解析会话令牌：依次校验令牌是否存在、是否撤销、是否过期。
+    pub fn resolve_session(&self, token: &str) -> Result<(Session, User), AuthError> {
+        let token = token.trim();
+        if token.is_empty() {
+            return Err(invalid_session());
+        }
+        let token_hash = password::hash_token(token);
+        let found = self
+            .conn
+            .query_row(
+                "SELECT s.id, s.user_id, s.actor, s.created_at, s.expires_at, s.revoked_at, \
+                 u.id, u.email, u.name, u.actor, u.created_at, u.updated_at \
+                 FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?1",
+                params![token_hash],
+                |row| {
+                    Ok((
+                        session_from_row(row)?,
+                        User {
+                            id: row.get(6)?,
+                            email: row.get(7)?,
+                            name: row.get(8)?,
+                            actor: row.get(9)?,
+                            created_at: row.get(10)?,
+                            updated_at: row.get(11)?,
+                        },
+                    ))
+                },
+            )
+            .optional()
+            .map_err(backend_err)?
+            .ok_or_else(invalid_session)?;
+        let (session, user) = found;
+        if session.revoked_at.is_some() {
+            return Err(AuthError::new(401, "SESSION_REVOKED", "会话已退出或撤销"));
+        }
+        if session.expires_at <= now_iso() {
+            return Err(AuthError::new(
+                401,
+                "SESSION_EXPIRED",
+                "会话已过期，请重新登录",
+            ));
+        }
+        Ok((session, user))
+    }
+
+    /// 登出：撤销令牌对应的未撤销会话并记审计；空令牌、未知令牌或已撤销会话幂等返回 `Ok(None)`。
+    pub fn logout(&mut self, token: &str) -> Result<Option<Session>, AuthError> {
+        let token = token.trim();
+        if token.is_empty() {
+            return Ok(None);
+        }
+        let token_hash = password::hash_token(token);
+        let found = self
+            .conn
+            .query_row(
+                "SELECT id, user_id, actor, created_at, expires_at, revoked_at FROM sessions WHERE token_hash = ?1 AND revoked_at IS NULL",
+                params![token_hash],
+                session_from_row,
+            )
+            .optional()
+            .map_err(backend_err)?;
+        let Some(mut session) = found else {
+            return Ok(None);
+        };
+        let revoked_at = now_iso();
+        self.conn
+            .execute(
+                "UPDATE sessions SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
+                params![revoked_at, session.id],
+            )
+            .map_err(backend_err)?;
+        session.revoked_at = Some(revoked_at);
+        let resource = format!("session:{}", session.id);
+        let _ = self.record_audit(&session.actor, "auth.logout", &resource, "ok", "");
+        Ok(Some(session))
+    }
+
+    // ---------- 二期：审计日志 ----------
+
+    /// 写入一条审计记录（`actor` 空白记 `anonymous`；`action/resource/outcome` 去首尾空白；`detail` 原样）。
+    pub fn record_audit(
+        &self,
+        actor: &str,
+        action: &str,
+        resource: &str,
+        outcome: &str,
+        detail: &str,
+    ) -> Result<AuditEntry, AuthError> {
+        insert_audit(&self.conn, actor, action, resource, outcome, detail)
+    }
+
+    /// 查询审计日志：`limit == 0` 按 100，clamp 到 `1..=500`；`action` 为 `Some` 时精确过滤；
+    /// 按 `at DESC, id DESC` 排序。
+    pub fn list_audit(
+        &self,
+        limit: u32,
+        action: Option<&str>,
+    ) -> Result<Vec<AuditEntry>, AuthError> {
+        let limit = if limit == 0 { 100 } else { limit };
+        let limit = i64::from(limit.clamp(1, 500));
+        let rows = match action {
+            Some(action) => {
+                let mut stmt = self
+                    .conn
+                    .prepare(
+                        "SELECT id, at, actor, action, resource, outcome, detail FROM auth_audit \
+                         WHERE action = ?1 ORDER BY at DESC, id DESC LIMIT ?2",
+                    )
+                    .map_err(backend_err)?;
+                let mapped = stmt
+                    .query_map(params![action, limit], audit_from_row)
+                    .map_err(backend_err)?;
+                mapped
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(backend_err)?
+            }
+            None => {
+                let mut stmt = self
+                    .conn
+                    .prepare(
+                        "SELECT id, at, actor, action, resource, outcome, detail FROM auth_audit \
+                         ORDER BY at DESC, id DESC LIMIT ?1",
+                    )
+                    .map_err(backend_err)?;
+                let mapped = stmt
+                    .query_map(params![limit], audit_from_row)
+                    .map_err(backend_err)?;
+                mapped
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(backend_err)?
+            }
+        };
+        Ok(rows)
     }
 }

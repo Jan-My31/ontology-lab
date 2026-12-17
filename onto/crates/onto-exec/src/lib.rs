@@ -12,10 +12,12 @@ pub mod ledger;
 
 use expr::{EvalContext, truthy, values_equal};
 use ledger::{
-    ApprovalRequest, ApprovalStatus, Ledger, LedgerError, Receipt, ReceiptStatus, new_id, now_iso,
-    today_iso,
+    ApprovalDecision, ApprovalRequest, ApprovalStatus, Ledger, LedgerError, Receipt, ReceiptStatus,
+    new_id, now_iso, parse_iso_secs, today_iso,
 };
-use onto_core::{ActionDef, FunctionDef, Issue, Ontology, Severity, check_properties};
+use onto_core::{
+    ActionDef, ApprovalStage, FunctionDef, Issue, Ontology, Severity, check_properties,
+};
 use onto_store::{Backend, StoreError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -123,11 +125,16 @@ pub struct Compensation {
     pub receipt: Receipt,
 }
 
-/// 审批通过的结果：审批单与因此生成的执行回执。
+/// 审批通过/推进的结果：审批单、最终回执（中间级为 None）与是否仍在等待后续审批。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApprovalResult {
     pub approval: ApprovalRequest,
-    pub receipt: Receipt,
+    /// 最终通过时生成的回执；中间级通过时为 None（尚未写记录）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<Receipt>,
+    /// 为真表示本级已通过但还有后续审批级，记录仍被锁定。
+    #[serde(default)]
+    pub pending: bool,
 }
 
 /// 单次批量执行最多处理的条目数。
@@ -535,6 +542,20 @@ impl Executor {
             })?;
             if truthy(&needs) {
                 let now = now_iso();
+                let stages = if policy.stages.is_empty() {
+                    vec![ApprovalStage {
+                        name: String::new(),
+                        approvers: policy.approvers.clone(),
+                        timeout_seconds: None,
+                        escalate_to: Vec::new(),
+                    }]
+                } else {
+                    policy.stages.clone()
+                };
+                let approvers = stages
+                    .first()
+                    .map(|s| s.approvers.clone())
+                    .unwrap_or_default();
                 let approval = ApprovalRequest {
                     id: new_id("apr"),
                     request_key: req.request_key.to_string(),
@@ -546,12 +567,18 @@ impl Executor {
                     params: req.params.clone(),
                     before: before.clone(),
                     after: after.clone(),
-                    approvers: policy.approvers.clone(),
+                    approvers,
                     status: ApprovalStatus::Pending,
                     decided_by: None,
                     decided_at: None,
                     decision_reason: None,
-                    created_at: now,
+                    created_at: now.clone(),
+                    stages,
+                    current_stage: 0,
+                    decisions: Vec::new(),
+                    stage_started_at: now,
+                    escalated: false,
+                    escalated_at: None,
                 };
                 self.ledger
                     .insert_approval(&approval)
@@ -825,7 +852,66 @@ impl Executor {
         })
     }
 
-    /// 批准待审批请求：代写记录并生成执行回执。
+    /// 当前待表决级：优先取 `stages[current_stage]`，越界回退首级，空阶段回退为单级 `approvers`。
+    fn stage_of(approval: &ApprovalRequest) -> ApprovalStage {
+        approval
+            .stages
+            .get(approval.current_stage)
+            .or_else(|| approval.stages.first())
+            .cloned()
+            .unwrap_or_else(|| ApprovalStage {
+                name: String::new(),
+                approvers: approval.approvers.clone(),
+                timeout_seconds: None,
+                escalate_to: Vec::new(),
+            })
+    }
+
+    /// 本级有效表决主体：本级 `approvers`，超时升级后并入 `escalate_to`。
+    fn effective_approvers(stage: &ApprovalStage, escalated: bool) -> Vec<&str> {
+        let mut out: Vec<&str> = stage.approvers.iter().map(String::as_str).collect();
+        if escalated {
+            for a in &stage.escalate_to {
+                if !out.contains(&a.as_str()) {
+                    out.push(a.as_str());
+                }
+            }
+        }
+        out
+    }
+
+    /// 当前级超时则追加升级审批人；非待审批或已升级不重复处理，升级时落库。
+    fn escalate_if_due(
+        &self,
+        approval: &mut ApprovalRequest,
+        now_iso: &str,
+    ) -> Result<bool, ExecError> {
+        if approval.status != ApprovalStatus::Pending || approval.escalated {
+            return Ok(false);
+        }
+        let stage = Self::stage_of(approval);
+        let Some(timeout) = stage.timeout_seconds else {
+            return Ok(false);
+        };
+        let (Some(started), Some(now_secs)) = (
+            parse_iso_secs(&approval.stage_started_at),
+            parse_iso_secs(now_iso),
+        ) else {
+            return Ok(false);
+        };
+        let timeout = i64::try_from(timeout).unwrap_or(i64::MAX);
+        if now_secs < started.saturating_add(timeout) {
+            return Ok(false);
+        }
+        approval.escalated = true;
+        approval.escalated_at = Some(now_iso.to_string());
+        self.ledger
+            .save_approval(approval)
+            .map_err(ExecError::from_ledger)?;
+        Ok(true)
+    }
+
+    /// 批准待审批请求：多级会签逐级推进，最后一级通过后代写记录并生成执行回执。
     pub fn approve<B: Backend + ?Sized>(
         &self,
         store: &B,
@@ -862,17 +948,53 @@ impl Executor {
                 ),
             ));
         }
-        if !approval.approvers.iter().any(|a| a == approver) {
+        let now = now_iso();
+        self.escalate_if_due(&mut approval, &now)?;
+        let stage_index = approval.current_stage;
+        let stage = Self::stage_of(&approval);
+        let allowed = Self::effective_approvers(&stage, approval.escalated);
+        if !allowed.contains(&approver) {
             return Err(ExecError::new(
                 403,
                 "NOT_AN_APPROVER",
-                format!("{approver} 不是审批请求 {approval_id} 指定的审批人"),
+                format!(
+                    "{approver} 不是审批请求 {approval_id} 第 {} 级的审批人",
+                    stage_index + 1
+                ),
             ));
+        }
+        if approval.decisions.iter().any(|d| d.approver == approver) {
+            return Err(ExecError::new(
+                409,
+                "APPROVER_ALREADY_DECIDED",
+                format!("{approver} 已在本审批中表决过，不能重复表决"),
+            ));
+        }
+        approval.decisions.push(ApprovalDecision {
+            stage: stage_index,
+            approver: approver.to_string(),
+            approved: true,
+            note: note.map(str::to_string),
+            at: now.clone(),
+        });
+        let total_stages = approval.stages.len().max(1);
+        if stage_index + 1 < total_stages {
+            approval.current_stage = stage_index + 1;
+            approval.stage_started_at = now;
+            approval.escalated = false;
+            approval.escalated_at = None;
+            self.ledger
+                .save_approval(&approval)
+                .map_err(ExecError::from_ledger)?;
+            return Ok(ApprovalResult {
+                approval,
+                receipt: None,
+                pending: true,
+            });
         }
         store
             .update_record(ontology_id, &approval.record_id, &approval.after)
             .map_err(ExecError::from_store)?;
-        let now = now_iso();
         let receipt = Receipt {
             request_key: approval.request_key.clone(),
             ontology_id: approval.ontology_id.clone(),
@@ -911,7 +1033,11 @@ impl Executor {
         self.ledger
             .save_approval(&approval)
             .map_err(ExecError::from_ledger)?;
-        Ok(ApprovalResult { approval, receipt })
+        Ok(ApprovalResult {
+            approval,
+            receipt: Some(receipt),
+            pending: false,
+        })
     }
 
     /// 驳回待审批请求：记录不动，锁随审批状态解除。
@@ -950,16 +1076,31 @@ impl Executor {
                 ),
             ));
         }
-        if !approval.approvers.iter().any(|a| a == approver) {
+        let now = now_iso();
+        self.escalate_if_due(&mut approval, &now)?;
+        let stage_index = approval.current_stage;
+        let stage = Self::stage_of(&approval);
+        let allowed = Self::effective_approvers(&stage, approval.escalated);
+        if !allowed.contains(&approver) {
             return Err(ExecError::new(
                 403,
                 "NOT_AN_APPROVER",
-                format!("{approver} 不是审批请求 {approval_id} 指定的审批人"),
+                format!(
+                    "{approver} 不是审批请求 {approval_id} 第 {} 级的审批人",
+                    stage_index + 1
+                ),
             ));
         }
+        approval.decisions.push(ApprovalDecision {
+            stage: stage_index,
+            approver: approver.to_string(),
+            approved: false,
+            note: note.map(str::to_string),
+            at: now.clone(),
+        });
         approval.status = ApprovalStatus::Rejected;
         approval.decided_by = Some(approver.to_string());
-        approval.decided_at = Some(now_iso());
+        approval.decided_at = Some(now);
         approval.decision_reason = note.map(str::to_string);
         self.ledger
             .save_approval(&approval)
@@ -974,9 +1115,15 @@ impl Executor {
     }
 
     pub fn list_approvals(&self, ontology_id: &str) -> Result<Vec<ApprovalRequest>, ExecError> {
-        self.ledger
+        let mut approvals = self
+            .ledger
             .list_approvals(ontology_id)
-            .map_err(ExecError::from_ledger)
+            .map_err(ExecError::from_ledger)?;
+        let now = now_iso();
+        for approval in &mut approvals {
+            self.escalate_if_due(approval, &now)?;
+        }
+        Ok(approvals)
     }
 }
 

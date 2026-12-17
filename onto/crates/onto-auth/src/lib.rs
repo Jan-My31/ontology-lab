@@ -1,4 +1,4 @@
-//! onto-auth：组织、角色与权限（RBAC）。
+//! onto-auth：组织、角色、权限（RBAC）、用户、登录会话与审计日志。
 //!
 //! 一期覆盖：
 //! - 组织（[`Organization`]）：隔离角色与成员；
@@ -6,14 +6,24 @@
 //! - 成员（[`Membership`]）：`actor` 在某组织内绑定若干角色；
 //! - 权限判定（[`AuthStore::check`]）：按成员角色的权限并集做模式匹配。
 //!
+//! 二期覆盖：
+//! - 用户（[`User`]）：邮箱唯一（trim + 小写归一）、`actor` 唯一；密码以 PBKDF2-HMAC-SHA256
+//!   加盐哈希存储（`pbkdf2-sha256$10000$<盐 hex>$<摘要 hex>`），任何接口都不回传密码材料；
+//! - 登录会话（[`Session`]）：[`AuthStore::login`] 签发 32 字节随机令牌（[`LoginResult::token`]
+//!   只在登录响应出现一次，库中只存 SHA-256 摘要），[`AuthStore::resolve_session`] 校验撤销与过期，
+//!   [`AuthStore::logout`] 幂等撤销；默认有效期 [`DEFAULT_SESSION_TTL_SECONDS`]（12 小时）；
+//! - 审计日志（[`AuditEntry`]）：登录/登出由存储自动记账（失败尽力而为），组织、角色、成员等操作由
+//!   调用方经 [`AuthStore::record_audit`] 写入，[`AuthStore::list_audit`] 按时间倒序分页查询。
+//!
 //! 存储独立于本体库与执行账本：默认 SQLite 文件 `onto-auth.db`（`ONTO_AUTH_DB`），
-//! 也支持 `:memory:`。一期只做组织/角色/权限与判定，不做登录会话与执行接口强制鉴权。
+//! 也支持 `:memory:`；用户、会话、审计与一期组织/角色/成员同库。
 
+mod password;
 pub mod permission;
 mod store;
 
 pub use permission::{matches, validate_actor, validate_permission};
-pub use store::AuthStore;
+pub use store::{AuthStore, DEFAULT_SESSION_TTL_SECONDS};
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -139,3 +149,58 @@ impl fmt::Display for AuthError {
 }
 
 impl std::error::Error for AuthError {}
+
+/// 用户：可登录账号，绑定唯一 `actor`（用于组织成员与权限判定）。
+/// 响应中不包含密码哈希等敏感材料。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct User {
+    pub id: String,
+    pub email: String,
+    pub name: String,
+    pub actor: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// 新建用户入参。`name` 省略或为空白时回退为 `actor`。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct NewUser {
+    pub email: String,
+    #[serde(default)]
+    pub name: String,
+    pub actor: String,
+    pub password: String,
+}
+
+/// 登录会话：`token` 只在登录响应出现一次，库中只存令牌摘要。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Session {
+    pub id: String,
+    pub user_id: String,
+    pub actor: String,
+    pub created_at: String,
+    pub expires_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<String>,
+}
+
+/// 登录成功结果：明文令牌（仅此一次）、会话与用户。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoginResult {
+    pub token: String,
+    pub session: Session,
+    pub user: User,
+}
+
+/// 审计日志条目。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuditEntry {
+    pub id: String,
+    pub at: String,
+    pub actor: String,
+    pub action: String,
+    pub resource: String,
+    pub outcome: String,
+    #[serde(default)]
+    pub detail: String,
+}
