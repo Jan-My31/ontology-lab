@@ -34,13 +34,13 @@
 
 **围绕业务对象统一语义、关联数据，为应用与 AI 提供可复用的业务能力。**
 
-Ontology Lab 是一套跑在本机的**本体平台实验台**：用一条真实业务域（订单交付）验证「AI 要改业务数据，到底靠什么拦得住」，同时用 Rust 复刻 qOntology 的平台能力、用 React 重做业务工作台。
+Ontology Lab 是一套跑在本机的**本体平台实验台**：用一条真实业务域（订单交付）验证「AI 要改业务数据，到底靠什么拦得住」，同时用 Rust 从零实现本体平台核心、用 React 重做业务工作台。
 
 它把业务中的对象、属性、关系和规则，与数据库、API 和文档中的真实数据建立联系，提供从领域建模、对象构建到查询、计算和业务执行的完整链路：
 
 - **`order-lab/`** — 在 ObjectStack 上跑通的一条业务域：十一个对象、四个动作、一条审批流程、一张动作执行账本，证明对象规则、审批门槛、动作账本这条链真的能拦住写入
 - **`order-lab/web/`** — React 19 + TypeScript + Vite 7 的交付工作台：订单列表、详情三张动作卡、执行回执、延期审批
-- **`order-lab/onto/`** — 用 Rust 从零写的本体平台核心（qOntology 的能力复刻），可插拔 SQLite / PostgreSQL / MySQL / NebulaGraph
+- **`order-lab/onto/`** — 用 Rust 从零写的本体平台核心（建模、存储、REST、动作执行），可插拔 SQLite / PostgreSQL / MySQL / NebulaGraph
 - **`order-lab/rust/build-ngl-rs/`** — 用 rust-anything 移植的 `buildNgl`（napi-rs）：36/36 录制用例一致，`gate` 通过
 
 > 名字里的 lab 是实验台，不是产品名：这里只有一个业务域，够证明这条链能跑，不够当平台用。
@@ -126,7 +126,7 @@ npx --yes pnpm@10.20.0 dev
 # 2. React 交付工作台（5173 开发，/api 代理到 3000）
 cd web && npm install && npm run dev
 
-# 3. Rust 复刻的本体核心 + REST 服务（8787）
+# 3. Rust 本体核心 + REST 服务（8787）
 cd ../onto && cargo test --workspace && cargo run -p onto-api
 
 # 4. rust-anything 移植单元（可选）
@@ -273,7 +273,7 @@ cargo check -p onto-store --features postgres,mysql,nebula --all-targets    # �
 ├── integrations/
 │   ├── erp-sync/            ERP 订单同步（逐行校验、水位、报告）
 │   └── nebula-sync/         任职关系同步（稳定 VID、边 rank、删边水位）
-├── onto/                    qOntology 的 Rust 复刻
+├── onto/                    用 Rust 从零写的本体平台核心
 │   └── crates/
 │       ├── onto-core/       本体模型、结构校验、版本与影响面
 │       ├── onto-store/      Backend trait + SQLite/PostgreSQL/MySQL/NebulaGraph
@@ -312,4 +312,4 @@ cargo check -p onto-store --features postgres,mysql,nebula --all-targets    # �
 
 ## 许可
 
-自建部分采用 MIT。底层依赖 [ObjectStack](https://github.com/objectstack-ai/objectstack)（Apache-2.0），使用与分发时请保留其版权与许可声明。`onto` 的能力设计参考 [qOntology](https://github.com/qiantongtech/qOntology)（Apache-2.0 及项目附加条件），未使用其代码；如需复用其品牌标识或商业授权，请遵循其许可与商业合作说明。
+自建部分采用 MIT。底层依赖 [ObjectStack](https://github.com/objectstack-ai/objectstack)（Apache-2.0），使用与分发时请保留其版权与许可声明。

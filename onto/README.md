@@ -1,10 +1,10 @@
-# onto：qOntology 的 Rust 复刻
+# onto：自研本体平台核心（Rust）
 
-在 `ontology-lab` 仓库里用 Rust 复刻 qOntology 的平台能力，不搬 Java 代码，按能力模块逐片重写；前端沿用 `../web`（React）。
+在 `ontology-lab` 仓库里用 Rust 从零实现本体平台核心，按能力模块逐片推进；前端沿用 `../web`（React）。
 
-## 与 qOntology 的能力对照
+## 能力模块对照
 
-| qOntology 能力模块 | Rust crate | 状态 |
+| 能力模块 | Rust crate | 状态 |
 | --- | --- | --- |
 | 本体建模（对象类型、属性、关系、约束、枚举、术语） | `onto-core` | 已实现：模型 + 结构校验 + 实例字段校验（14 单测 + 1 文档测试） |
 | 治理：版本与变更影响 | `onto-core::version` | 已实现：差异、破坏性判定、影响面 |
@@ -16,7 +16,7 @@
 
 ```
 onto/
-  Cargo.toml           工作区：onto-core / onto-store / onto-api
+  Cargo.toml           工作区：onto-core / onto-store / onto-exec / onto-api
   crates/
     onto-core/         模型、结构校验、版本差异与影响面（含 ActionDef）
     onto-store/        Backend trait + SQL 方言（SQLite/PostgreSQL/MySQL）+ NebulaGraph
