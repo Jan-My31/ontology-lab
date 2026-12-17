@@ -93,6 +93,7 @@ pub fn diff(a: &Ontology, b: &Ontology) -> Diff {
     diff_object_types(a, b, &mut changes, &mut touched);
     diff_relations(a, b, &mut changes, &mut touched);
     diff_enums(a, b, &mut changes, &mut touched);
+    diff_actions(a, b, &mut changes, &mut touched);
 
     let breaking = changes.iter().any(|c| c.breaking);
     let impacted = if breaking {
@@ -439,4 +440,102 @@ fn impacted_object_types(onto: &Ontology, touched: &BTreeSet<String>) -> Vec<Str
         }
     }
     out.into_iter().collect()
+}
+
+/// 业务动作差异：动作被删或改写行为（对象、参数、条件、赋值、审批）算破坏，
+/// 改动会波及所挂对象类型及其依赖方；改名、改标签、改 AI 治理标记不算破坏。
+fn diff_actions(
+    a: &Ontology,
+    b: &Ontology,
+    changes: &mut Vec<Change>,
+    touched: &mut BTreeSet<String>,
+) {
+    let old: BTreeMap<&str, _> = a.actions.iter().map(|x| (x.id.as_str(), x)).collect();
+    let new: BTreeMap<&str, _> = b.actions.iter().map(|x| (x.id.as_str(), x)).collect();
+
+    for (id, act) in &new {
+        if !old.contains_key(id) {
+            changes.push(added(format!("action:{id}"), act.name.clone(), false));
+        }
+    }
+    for (id, act) in &old {
+        if !new.contains_key(id) {
+            changes.push(removed(format!("action:{id}"), act.name.clone(), true));
+            touched.insert(act.object_type.clone());
+        }
+    }
+    for (id, new_act) in &new {
+        let Some(old_act) = old.get(id) else { continue };
+        let path = format!("action:{id}");
+        if old_act.name != new_act.name {
+            changes.push(changed(
+                format!("{path}.name"),
+                old_act.name.clone(),
+                new_act.name.clone(),
+                false,
+            ));
+        }
+        if old_act.label != new_act.label {
+            changes.push(changed(
+                format!("{path}.label"),
+                old_act.label.clone(),
+                new_act.label.clone(),
+                false,
+            ));
+        }
+        if old_act.object_type != new_act.object_type {
+            changes.push(changed(
+                format!("{path}.object_type"),
+                old_act.object_type.clone(),
+                new_act.object_type.clone(),
+                true,
+            ));
+            touched.insert(old_act.object_type.clone());
+            touched.insert(new_act.object_type.clone());
+        }
+        if old_act.params != new_act.params {
+            changes.push(changed(
+                format!("{path}.params"),
+                format!("{:?}", old_act.params),
+                format!("{:?}", new_act.params),
+                true,
+            ));
+            touched.insert(new_act.object_type.clone());
+        }
+        if old_act.condition != new_act.condition {
+            changes.push(changed(
+                format!("{path}.condition"),
+                old_act.condition.clone().unwrap_or_default(),
+                new_act.condition.clone().unwrap_or_default(),
+                true,
+            ));
+            touched.insert(new_act.object_type.clone());
+        }
+        if old_act.assignments != new_act.assignments {
+            changes.push(changed(
+                format!("{path}.assignments"),
+                format!("{:?}", old_act.assignments),
+                format!("{:?}", new_act.assignments),
+                true,
+            ));
+            touched.insert(new_act.object_type.clone());
+        }
+        if old_act.approval != new_act.approval {
+            changes.push(changed(
+                format!("{path}.approval"),
+                format!("{:?}", old_act.approval),
+                format!("{:?}", new_act.approval),
+                true,
+            ));
+            touched.insert(new_act.object_type.clone());
+        }
+        if old_act.ai != new_act.ai {
+            changes.push(changed(
+                format!("{path}.ai"),
+                format!("{:?}", old_act.ai),
+                format!("{:?}", new_act.ai),
+                false,
+            ));
+        }
+    }
 }

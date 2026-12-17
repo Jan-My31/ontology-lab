@@ -14,6 +14,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use onto_core::{Diff, Issue, Ontology, Severity, diff};
+use onto_exec::ledger::{ApprovalRequest, Receipt};
+use onto_exec::{Compensation, ExecError, ExecOutcome, ExecuteRequest, Executor};
 use onto_store::{Backend, Direction, Neighbor, Provenance, Record, Relation, StoreError};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -24,11 +26,30 @@ use std::sync::{Arc, Mutex, MutexGuard};
 /// 换 PostgreSQL / MySQL 后可以把锁收到事务里。
 pub type Shared<B> = Arc<Mutex<B>>;
 
+/// 共享执行器句柄（账本连接同样不是 `Sync`）。
+pub type SharedExec = Arc<Mutex<Executor>>;
+
+/// 路由状态：对象存储 + 动作执行器。加锁顺序固定为「先执行器、后存储」。
+pub struct ApiState<B> {
+    pub store: Shared<B>,
+    pub exec: SharedExec,
+}
+
+impl<B> Clone for ApiState<B> {
+    fn clone(&self) -> Self {
+        Self {
+            store: self.store.clone(),
+            exec: self.exec.clone(),
+        }
+    }
+}
+
 /// 路由表。`B` 是任意 [`Backend`] 实现，测试用内存 SQLite，生产换驱动即可。
-pub fn router<B>(store: Shared<B>) -> Router
+pub fn router<B>(store: Shared<B>, exec: SharedExec) -> Router
 where
     B: Backend + Send + 'static,
 {
+    let state = ApiState { store, exec };
     Router::new()
         .route("/health", get(health))
         .route("/api/ontologies", get(list_ontologies))
@@ -51,8 +72,26 @@ where
             get(get_neighbors),
         )
         .route("/api/ontologies/{id}/relations", post(add_relation))
+        .route(
+            "/api/ontologies/{id}/actions/{aid}/execute",
+            post(execute_action),
+        )
+        .route("/api/ontologies/{id}/receipts", get(list_receipts))
+        .route(
+            "/api/ontologies/{id}/receipts/{key}/compensate",
+            post(compensate_action),
+        )
+        .route("/api/ontologies/{id}/approvals", get(list_approvals))
+        .route(
+            "/api/ontologies/{id}/approvals/{aid}/approve",
+            post(approve_action),
+        )
+        .route(
+            "/api/ontologies/{id}/approvals/{aid}/reject",
+            post(reject_action),
+        )
         .fallback(route_not_found)
-        .with_state(store)
+        .with_state(state)
 }
 
 // ---------- 请求体 ----------
@@ -87,6 +126,31 @@ pub struct ListQuery {
     pub offset: Option<u32>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ExecuteBody {
+    pub record_id: String,
+    #[serde(default)]
+    pub params: Map<String, Value>,
+    pub request_key: String,
+    pub actor: String,
+    /// 智能体发起时置真，触发 AI 治理（暴露范围与人工确认）。
+    #[serde(default)]
+    pub as_agent: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct CompensateBody {
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DecideBody {
+    pub approver: String,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub struct NeighborQuery {
     pub relation_type: Option<String>,
@@ -112,6 +176,16 @@ impl ApiError {
             code: code.into(),
             message: message.into(),
             issues: Vec::new(),
+        }
+    }
+
+    /// 执行层错误已经带 HTTP 语义（状态码 + 稳定错误码 + issues），直接透传。
+    pub fn from_exec(err: ExecError) -> Self {
+        Self {
+            status: StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            code: err.code,
+            message: err.message,
+            issues: err.issues,
         }
     }
 
@@ -200,18 +274,18 @@ async fn health() -> Json<Value> {
 // ---------- 本体 ----------
 
 async fn list_ontologies<B: Backend + Send>(
-    State(state): State<Shared<B>>,
+    State(state): State<ApiState<B>>,
 ) -> Result<Json<Value>, ApiError> {
-    let store = lock(&state)?;
+    let store = lock(&state.store)?;
     let rows = store.list_ontologies().map_err(ApiError::from_store)?;
     Ok(Json(json!({"total": rows.len(), "ontologies": rows})))
 }
 
 async fn get_ontology<B: Backend + Send>(
-    State(state): State<Shared<B>>,
+    State(state): State<ApiState<B>>,
     Path(id): Path<String>,
 ) -> Result<Json<Ontology>, ApiError> {
-    let store = lock(&state)?;
+    let store = lock(&state.store)?;
     store
         .get_ontology(&id)
         .map(Json)
@@ -219,7 +293,7 @@ async fn get_ontology<B: Backend + Send>(
 }
 
 async fn save_ontology<B: Backend + Send>(
-    State(state): State<Shared<B>>,
+    State(state): State<ApiState<B>>,
     Path(id): Path<String>,
     body: Result<Json<Ontology>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
@@ -233,7 +307,13 @@ async fn save_ontology<B: Backend + Send>(
             format!("路径 id 是 {id}，请求体 id 是 {}", onto.id),
         ));
     }
-    let store = lock(&state)?;
+    // 结构校验（onto-core）与表达式语法校验（onto-exec）合并，有 error 不落库
+    let mut issues = onto_core::validate(&onto);
+    issues.extend(Executor::validate_actions(&onto));
+    if issues.iter().any(|i| i.severity == Severity::Error) {
+        return Err(ApiError::from_store(StoreError::Issues(issues)));
+    }
+    let store = lock(&state.store)?;
     let warnings: Vec<Issue> = store
         .save_ontology(&onto)
         .map_err(ApiError::from_store)?
@@ -244,12 +324,12 @@ async fn save_ontology<B: Backend + Send>(
 }
 
 async fn diff_ontology<B: Backend + Send>(
-    State(state): State<Shared<B>>,
+    State(state): State<ApiState<B>>,
     Path(id): Path<String>,
     body: Result<Json<Ontology>, JsonRejection>,
 ) -> Result<Json<Diff>, ApiError> {
     let candidate = body_json(body)?;
-    let store = lock(&state)?;
+    let store = lock(&state.store)?;
     let current = store.get_ontology(&id).map_err(ApiError::from_store)?;
     Ok(Json(diff(&current, &candidate)))
 }
@@ -257,14 +337,14 @@ async fn diff_ontology<B: Backend + Send>(
 // ---------- 实例 ----------
 
 async fn list_records<B: Backend + Send>(
-    State(state): State<Shared<B>>,
+    State(state): State<ApiState<B>>,
     Path(id): Path<String>,
     query: Result<Query<ListQuery>, QueryRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let q = query_params(query)?;
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
     let offset = q.offset.unwrap_or(0);
-    let store = lock(&state)?;
+    let store = lock(&state.store)?;
     // 本体不存在时给 404，而不是空列表
     store.get_ontology(&id).map_err(ApiError::from_store)?;
     let records = store
@@ -279,12 +359,12 @@ async fn list_records<B: Backend + Send>(
 }
 
 async fn insert_record<B: Backend + Send>(
-    State(state): State<Shared<B>>,
+    State(state): State<ApiState<B>>,
     Path(id): Path<String>,
     body: Result<Json<InsertRecordBody>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Record>), ApiError> {
     let body = body_json(body)?;
-    let store = lock(&state)?;
+    let store = lock(&state.store)?;
     let record = store
         .insert_record(&id, &body.object_type, &body.data, &body.provenance)
         .map_err(ApiError::from_store)?;
@@ -292,10 +372,10 @@ async fn insert_record<B: Backend + Send>(
 }
 
 async fn get_record<B: Backend + Send>(
-    State(state): State<Shared<B>>,
+    State(state): State<ApiState<B>>,
     Path((id, rid)): Path<(String, String)>,
 ) -> Result<Json<Record>, ApiError> {
-    let store = lock(&state)?;
+    let store = lock(&state.store)?;
     store
         .get_record(&id, &rid)
         .map(Json)
@@ -303,12 +383,15 @@ async fn get_record<B: Backend + Send>(
 }
 
 async fn update_record<B: Backend + Send>(
-    State(state): State<Shared<B>>,
+    State(state): State<ApiState<B>>,
     Path((id, rid)): Path<(String, String)>,
     body: Result<Json<UpdateRecordBody>, JsonRejection>,
 ) -> Result<Json<Record>, ApiError> {
     let body = body_json(body)?;
-    let store = lock(&state)?;
+    let exec = lock(&state.exec)?;
+    let store = lock(&state.store)?;
+    exec.check_unlocked(&id, &rid)
+        .map_err(ApiError::from_exec)?;
     store
         .update_record(&id, &rid, &body.patch)
         .map(Json)
@@ -316,10 +399,13 @@ async fn update_record<B: Backend + Send>(
 }
 
 async fn delete_record<B: Backend + Send>(
-    State(state): State<Shared<B>>,
+    State(state): State<ApiState<B>>,
     Path((id, rid)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
-    let store = lock(&state)?;
+    let exec = lock(&state.exec)?;
+    let store = lock(&state.store)?;
+    exec.check_unlocked(&id, &rid)
+        .map_err(ApiError::from_exec)?;
     let deleted = store
         .delete_record(&id, &rid)
         .map_err(ApiError::from_store)?;
@@ -335,10 +421,10 @@ async fn delete_record<B: Backend + Send>(
 }
 
 async fn get_provenance<B: Backend + Send>(
-    State(state): State<Shared<B>>,
+    State(state): State<ApiState<B>>,
     Path((id, rid)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
-    let store = lock(&state)?;
+    let store = lock(&state.store)?;
     // 先确认记录存在，避免给已删除记录返回空数组
     store.get_record(&id, &rid).map_err(ApiError::from_store)?;
     let rows: Vec<Provenance> = store.provenance(&rid).map_err(ApiError::from_store)?;
@@ -350,12 +436,12 @@ async fn get_provenance<B: Backend + Send>(
 // ---------- 关系 ----------
 
 async fn add_relation<B: Backend + Send>(
-    State(state): State<Shared<B>>,
+    State(state): State<ApiState<B>>,
     Path(id): Path<String>,
     body: Result<Json<AddRelationBody>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Relation>), ApiError> {
     let body = body_json(body)?;
-    let store = lock(&state)?;
+    let store = lock(&state.store)?;
     let relation = store
         .add_relation(
             &id,
@@ -369,7 +455,7 @@ async fn add_relation<B: Backend + Send>(
 }
 
 async fn get_neighbors<B: Backend + Send>(
-    State(state): State<Shared<B>>,
+    State(state): State<ApiState<B>>,
     Path((id, rid)): Path<(String, String)>,
     query: Result<Query<NeighborQuery>, QueryRejection>,
 ) -> Result<Json<Value>, ApiError> {
@@ -386,7 +472,7 @@ async fn get_neighbors<B: Backend + Send>(
             ));
         }
     };
-    let store = lock(&state)?;
+    let store = lock(&state.store)?;
     store.get_record(&id, &rid).map_err(ApiError::from_store)?;
     let neighbors: Vec<Neighbor> = store
         .neighbors(
@@ -400,4 +486,122 @@ async fn get_neighbors<B: Backend + Send>(
     Ok(Json(
         json!({"count": neighbors.len(), "neighbors": neighbors}),
     ))
+}
+
+// ---------- 动作执行、账本与审批 ----------
+
+async fn execute_action<B: Backend + Send>(
+    State(state): State<ApiState<B>>,
+    Path((id, aid)): Path<(String, String)>,
+    body: Result<Json<ExecuteBody>, JsonRejection>,
+) -> Result<(StatusCode, Json<ExecOutcome>), ApiError> {
+    let body = body_json(body)?;
+    let onto = {
+        let store = lock(&state.store)?;
+        store.get_ontology(&id).map_err(ApiError::from_store)?
+    };
+    // 先执行器后存储，顺序与补偿/审批一致
+    let exec = lock(&state.exec)?;
+    let store = lock(&state.store)?;
+    let outcome = exec
+        .execute(
+            &*store,
+            &onto,
+            &ExecuteRequest {
+                action_id: &aid,
+                record_id: &body.record_id,
+                params: &body.params,
+                request_key: &body.request_key,
+                actor: &body.actor,
+                as_agent: body.as_agent,
+            },
+        )
+        .map_err(ApiError::from_exec)?;
+    let status = match &outcome {
+        ExecOutcome::Done {
+            idempotent: false, ..
+        } => StatusCode::CREATED,
+        ExecOutcome::Done {
+            idempotent: true, ..
+        } => StatusCode::OK,
+        ExecOutcome::AwaitingApproval { .. } => StatusCode::ACCEPTED,
+    };
+    Ok((status, Json(outcome)))
+}
+
+async fn list_receipts<B: Backend + Send>(
+    State(state): State<ApiState<B>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let exec = lock(&state.exec)?;
+    {
+        let store = lock(&state.store)?;
+        store.get_ontology(&id).map_err(ApiError::from_store)?;
+    }
+    let receipts: Vec<Receipt> = exec.list_receipts(&id).map_err(ApiError::from_exec)?;
+    Ok(Json(json!({"count": receipts.len(), "receipts": receipts})))
+}
+
+async fn compensate_action<B: Backend + Send>(
+    State(state): State<ApiState<B>>,
+    Path((id, key)): Path<(String, String)>,
+    body: Result<Json<CompensateBody>, JsonRejection>,
+) -> Result<Json<Compensation>, ApiError> {
+    let body = body_json(body)?;
+    let exec = lock(&state.exec)?;
+    let store = lock(&state.store)?;
+    store.get_ontology(&id).map_err(ApiError::from_store)?;
+    let result = exec
+        .compensate(&*store, &id, &key, &body.reason)
+        .map_err(ApiError::from_exec)?;
+    Ok(Json(result))
+}
+
+async fn list_approvals<B: Backend + Send>(
+    State(state): State<ApiState<B>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let exec = lock(&state.exec)?;
+    {
+        let store = lock(&state.store)?;
+        store.get_ontology(&id).map_err(ApiError::from_store)?;
+    }
+    let approvals: Vec<ApprovalRequest> = exec.list_approvals(&id).map_err(ApiError::from_exec)?;
+    Ok(Json(
+        json!({"count": approvals.len(), "approvals": approvals}),
+    ))
+}
+
+async fn approve_action<B: Backend + Send>(
+    State(state): State<ApiState<B>>,
+    Path((id, aid)): Path<(String, String)>,
+    body: Result<Json<DecideBody>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let body = body_json(body)?;
+    let exec = lock(&state.exec)?;
+    let store = lock(&state.store)?;
+    store.get_ontology(&id).map_err(ApiError::from_store)?;
+    let result = exec
+        .approve(&*store, &id, &aid, &body.approver, body.note.as_deref())
+        .map_err(ApiError::from_exec)?;
+    Ok(Json(
+        json!({"approval": result.approval, "receipt": result.receipt}),
+    ))
+}
+
+async fn reject_action<B: Backend + Send>(
+    State(state): State<ApiState<B>>,
+    Path((id, aid)): Path<(String, String)>,
+    body: Result<Json<DecideBody>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let body = body_json(body)?;
+    let exec = lock(&state.exec)?;
+    {
+        let store = lock(&state.store)?;
+        store.get_ontology(&id).map_err(ApiError::from_store)?;
+    }
+    let approval = exec
+        .reject(&id, &aid, &body.approver, body.note.as_deref())
+        .map_err(ApiError::from_exec)?;
+    Ok(Json(json!({"approval": approval})))
 }

@@ -231,6 +231,123 @@ pub fn validate(onto: &Ontology) -> Vec<Issue> {
         }
     }
 
+    // 业务动作
+    let mut seen_action = HashSet::new();
+    for a in &onto.actions {
+        let path = format!("action:{}", a.id);
+        if !seen_action.insert(a.id.as_str()) {
+            issues.push(Issue::error("duplicate_action_id", &path, "动作 id 重复"));
+        }
+        let known_object = onto.object_type(&a.object_type).is_some();
+        if !known_object {
+            issues.push(Issue::error(
+                "unknown_action_object_type",
+                format!("{path}.object_type"),
+                format!("动作挂在的对象类型 {} 不存在", a.object_type),
+            ));
+        }
+        if a.condition.as_deref().is_some_and(|c| c.trim().is_empty()) {
+            issues.push(Issue::error(
+                "action_condition_blank",
+                format!("{path}.condition"),
+                "前置条件写了空串；始终可执行请省略 condition",
+            ));
+        }
+        let mut seen_param = HashSet::new();
+        for p in &a.params {
+            let ppath = format!("{path}.param:{}", p.name);
+            if !seen_param.insert(p.name.as_str()) {
+                issues.push(Issue::error(
+                    "duplicate_action_param",
+                    &ppath,
+                    "动作参数名重复",
+                ));
+            }
+            if p.data_type == DataType::Enum {
+                match p.enum_ref.as_deref() {
+                    None => issues.push(Issue::error(
+                        "enum_ref_missing",
+                        &ppath,
+                        "枚举参数没有指定枚举",
+                    )),
+                    Some(r) if !enum_ids.contains(r) => issues.push(Issue::error(
+                        "unknown_enum",
+                        &ppath,
+                        format!("引用的枚举 {r} 不存在"),
+                    )),
+                    Some(_) => {}
+                }
+            }
+            if p.data_type == DataType::Reference {
+                match p.reference.as_deref() {
+                    None => issues.push(Issue::error(
+                        "reference_missing",
+                        &ppath,
+                        "引用参数没有指定对象类型",
+                    )),
+                    Some(r) if !type_ids.contains(r) => issues.push(Issue::error(
+                        "unknown_reference",
+                        &ppath,
+                        format!("引用的对象类型 {r} 不存在"),
+                    )),
+                    Some(_) => {}
+                }
+            }
+        }
+        let object_props: HashSet<String> = if known_object {
+            onto.effective_properties(&a.object_type)
+                .into_iter()
+                .map(|p| p.name)
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let mut seen_assign = HashSet::new();
+        for f in &a.assignments {
+            let fpath = format!("{path}.assignment:{}", f.property);
+            if !seen_assign.insert(f.property.as_str()) {
+                issues.push(Issue::error(
+                    "duplicate_assignment",
+                    &fpath,
+                    "同一属性被赋值多次",
+                ));
+            }
+            if known_object && !object_props.contains(&f.property) {
+                issues.push(Issue::error(
+                    "unknown_assignment_property",
+                    &fpath,
+                    format!(
+                        "赋值目标 {} 不是对象类型 {} 的属性",
+                        f.property, a.object_type
+                    ),
+                ));
+            }
+            if f.expression.trim().is_empty() {
+                issues.push(Issue::error(
+                    "assignment_without_expression",
+                    &fpath,
+                    "赋值表达式为空",
+                ));
+            }
+        }
+        if let Some(ap) = &a.approval {
+            if ap.when.trim().is_empty() {
+                issues.push(Issue::error(
+                    "approval_without_condition",
+                    format!("{path}.approval.when"),
+                    "审批策略没有写触发条件",
+                ));
+            }
+            if ap.approvers.is_empty() {
+                issues.push(Issue::error(
+                    "approval_without_approvers",
+                    format!("{path}.approval.approvers"),
+                    "审批策略没有指定审批主体",
+                ));
+            }
+        }
+    }
+
     // 术语
     let mut seen_term = HashSet::new();
     for t in &onto.terms {

@@ -14,8 +14,8 @@ pub mod validate;
 pub mod version;
 
 pub use model::{
-    Cardinality, Constraint, ConstraintKind, DataType, EnumDef, EnumValue, ObjectType, Ontology,
-    Property, RelationType, Term,
+    ActionDef, AiGovernance, ApprovalPolicy, Cardinality, Constraint, ConstraintKind, DataType,
+    EnumDef, EnumValue, FieldAssignment, ObjectType, Ontology, Property, RelationType, Term,
 };
 pub use validate::{
     Issue, Severity, check_properties, validate, validate_record, validate_relation_record,
@@ -115,6 +115,7 @@ mod tests {
                 definition: "对客户承诺的交付日期".into(),
                 element_ref: Some("property:order.promised_date".into()),
             }],
+            ..Default::default()
         }
     }
 
@@ -277,5 +278,90 @@ mod tests {
     fn identical_models_produce_no_changes() {
         let onto = base();
         assert!(diff(&onto, &onto.clone()).is_empty());
+    }
+
+    fn action(onto: &mut Ontology) -> &mut crate::ActionDef {
+        onto.actions.push(crate::ActionDef {
+            id: "change_date".into(),
+            name: "changeDate".into(),
+            label: "改交付日期".into(),
+            object_type: "order".into(),
+            params: vec![Property {
+                required: true,
+                ..prop("new_date", DataType::Date)
+            }],
+            condition: Some("record.status != \"closed\"".into()),
+            assignments: vec![crate::FieldAssignment {
+                property: "promised_date".into(),
+                expression: "params.new_date".into(),
+            }],
+            ..Default::default()
+        });
+        onto.actions.last_mut().unwrap()
+    }
+
+    #[test]
+    fn action_structure_is_validated() {
+        let mut onto = base();
+        action(&mut onto);
+        assert!(validate(&onto).is_empty());
+
+        let mut bad = onto.clone();
+        {
+            let a = &mut bad.actions[0];
+            a.object_type = "ghost".into();
+            a.params.push(prop("new_date", DataType::Date));
+            a.approval = Some(crate::ApprovalPolicy {
+                when: "true".into(),
+                approvers: vec![],
+            });
+        }
+        // 另一条动作挂对对象类型，但赋值目标是它没有的属性
+        bad.actions.push(crate::ActionDef {
+            id: "bad_assign".into(),
+            name: "badAssign".into(),
+            object_type: "order".into(),
+            assignments: vec![crate::FieldAssignment {
+                property: "no_such_prop".into(),
+                expression: "params.new_date".into(),
+            }],
+            ..Default::default()
+        });
+        let codes: Vec<String> = validate(&bad).into_iter().map(|i| i.code).collect();
+        assert!(codes.contains(&"unknown_action_object_type".to_string()));
+        assert!(codes.contains(&"duplicate_action_param".to_string()));
+        assert!(codes.contains(&"unknown_assignment_property".to_string()));
+        assert!(codes.contains(&"approval_without_approvers".to_string()));
+    }
+
+    #[test]
+    fn changing_an_action_assignment_is_breaking() {
+        let mut old = base();
+        action(&mut old);
+        let mut new = old.clone();
+        new.version = "2.0.0".into();
+        new.actions[0].assignments[0].expression = "params.new_date".into();
+        new.actions[0].label = "改期".into();
+        assert!(!diff(&old, &new).breaking);
+
+        new.actions[0].assignments[0].expression = "record.promised_date".into();
+        let d = diff(&old, &new);
+        assert!(d.breaking);
+        assert!(d.impacted.contains(&"order".to_string()));
+        assert!(
+            d.changes
+                .iter()
+                .any(|c| c.path == "action:change_date.assignments" && c.breaking)
+        );
+
+        let mut removed = old.clone();
+        removed.actions.clear();
+        let d = diff(&old, &removed);
+        assert!(d.breaking);
+        assert!(
+            d.changes
+                .iter()
+                .any(|c| c.path == "action:change_date" && c.kind == ChangeKind::Removed)
+        );
     }
 }

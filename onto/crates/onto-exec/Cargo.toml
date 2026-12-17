@@ -1,0 +1,14 @@
+[package]
+name = "onto-exec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "业务动作执行：条件/赋值表达式、幂等执行账本、审批与原路补偿"
+
+[dependencies]
+onto-core = { path = "../onto-core" }
+onto-store = { path = "../onto-store" }
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true

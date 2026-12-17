@@ -22,6 +22,9 @@ pub struct Ontology {
     pub enums: Vec<EnumDef>,
     #[serde(default)]
     pub terms: Vec<Term>,
+    /// 业务动作：挂在对象类型上的可执行能力（参数、条件、赋值、AI 治理、审批策略）。
+    #[serde(default)]
+    pub actions: Vec<ActionDef>,
 }
 
 /// 对象类型：一类业务事物的含义与结构。
@@ -164,7 +167,65 @@ pub struct Term {
     pub element_ref: Option<String>,
 }
 
+/// 业务动作定义。表达式是字符串，由 `onto-exec` 解析与求值；这里只存形状。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ActionDef {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub label: String,
+    /// 挂在哪个对象类型上；动作只改写该类型的实例。
+    pub object_type: String,
+    /// 调用参数（与属性同一套类型/必填/枚举定义）。
+    #[serde(default)]
+    pub params: Vec<Property>,
+    /// 可执行前置条件；为空表示始终可执行。为 false 时执行被拒绝，不只是隐藏入口。
+    #[serde(default)]
+    pub condition: Option<String>,
+    /// 写入计划：每个目标属性一条表达式，只允许写声明过的属性。
+    #[serde(default)]
+    pub assignments: Vec<FieldAssignment>,
+    /// AI 治理：是否暴露给智能体、是否必须由人确认。
+    #[serde(default)]
+    pub ai: AiGovernance,
+    /// 审批策略：`when` 为真时走审批而不是直接写。
+    #[serde(default)]
+    pub approval: Option<ApprovalPolicy>,
+}
+
+/// 一个字段赋值：执行时对 `expression` 求值后写入 `property`。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FieldAssignment {
+    pub property: String,
+    pub expression: String,
+}
+
+/// AI 治理标记。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AiGovernance {
+    /// 是否出现在智能体的可用动作清单里。
+    #[serde(default)]
+    pub exposed: bool,
+    /// 为真时智能体直接调用会被拒绝（需人确认）。
+    #[serde(default)]
+    pub requires_confirmation: bool,
+}
+
+/// 审批策略。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ApprovalPolicy {
+    /// 条件为真时进入审批；对 `record` 与 `params` 求值。
+    pub when: String,
+    /// 有权批准/驳回的主体（如岗位 id）。
+    #[serde(default)]
+    pub approvers: Vec<String>,
+}
+
 impl Ontology {
+    pub fn action(&self, id: &str) -> Option<&ActionDef> {
+        self.actions.iter().find(|a| a.id == id)
+    }
+
     pub fn object_type(&self, id: &str) -> Option<&ObjectType> {
         self.object_types.iter().find(|o| o.id == id)
     }

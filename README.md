@@ -185,8 +185,8 @@ cargo check -p onto-store --features postgres,mysql,nebula --all-targets    # �
 | **工作空间与资产管理** | 统一管理项目、本体空间和业务资料；术语、属性、类型、枚举、模型可跨项目引用。 | `onto-core`（术语、枚举、接口契约） | 部分 |
 | **本体建模** | 把业务对象、属性、关系、接口契约和约束写进可验证的本体模型；结构验证发现遗漏，导入导出复用模型。 | `onto-core::model` / `validate` | 已实现 |
 | **数据集成与知识构建** | 数据源连接、数据集映射、知识抽取、实体对齐、冲突处理、质量校验与来源追踪。 | `onto-store` 血缘；`integrations/`；`onto-ingest` 未开始 | 部分 |
-| **对象与知识服务** | 对象搜索、详情、关系与图谱探索；通过 REST API、SDK、MCP 提供服务。 | `onto-store`（实例、关系、as-of）；`onto-api`（axum REST：本体/版本差异、实例、关系、血缘）；搜索索引与 MCP 未做 | 部分 |
-| **业务逻辑与执行** | 用函数配置计算、指标、规则和 Action，支持测试、批量执行、审批和自动化，在执行中心追踪参数、状态、结果及外部回执。 | `src/actions` 动作账本与审批；`onto-exec` 未开始 | 部分 |
+| **对象与知识服务** | 对象搜索、详情、关系与图谱探索；通过 REST API、SDK、MCP 提供服务。 | `onto-store`（实例、关系、as-of）；`onto-api`（axum REST：本体/版本差异、实例、关系、血缘、动作执行/回执/审批）；搜索索引与 MCP 未做 | 部分 |
+| **业务逻辑与执行** | 用函数配置计算、指标、规则和 Action，支持测试、批量执行、审批和自动化，在执行中心追踪参数、状态、结果及外部回执。 | `src/actions` 动作账本与审批（ObjectStack 侧）；`onto-exec`（Rust）：动作表达式、幂等执行账本、审批锁与批准写回、原路补偿（阶段一） | 部分 |
 | **本体应用** | 用同一套本体构建业务页面、看板与智能体，把对象列表、详情、表单与授权 Action 组合。 | `web/`（React 交付工作台） | 部分 |
 | **治理与平台管理** | 组织、角色、资源权限与敏感数据控制贯穿建模、发布与运行；变更影响可检查、运行可审计。 | `onto-core::version`（版本与影响面）+ `onto-api` 差异接口；`onto-auth` 未开始 | 部分 |
 
@@ -223,7 +223,7 @@ cargo check -p onto-store --features postgres,mysql,nebula --all-targets    # �
 
 | 接入方式 | 使用范围 | 状态 |
 | --- | --- | --- |
-| **REST API** | 在已有应用中查询对象、遍历关系和调用预定义动作（`order-lab` 的 ObjectStack REST；`onto` 自研 axum REST 覆盖本体/实例/关系/血缘） | 可用 |
+| **REST API** | 在已有应用中查询对象、遍历关系和调用预定义动作（`order-lab` 的 ObjectStack REST；`onto` 自研 axum REST 覆盖本体/实例/关系/血缘/动作/审批） | 可用 |
 | **MCP** | 向智能体提供对象查询与受控动作 | 规划 |
 | **React 工作台** | 订单列表、订单详情三张动作卡、执行回执、延期审批 | 可用 |
 
@@ -246,7 +246,8 @@ cargo check -p onto-store --features postgres,mysql,nebula --all-targets    # �
 | [`docs/react-frontend.md`](docs/react-frontend.md) | React 工作台与接口外壳说明 |
 | [`docs/rust-port.md`](docs/rust-port.md) | rust-anything 移植 `buildNgl` 的全过程与性能结论 |
 | [`docs/onto-api.md`](docs/onto-api.md) | onto-api 接口清单、错误码与 26 步真实请求实测 |
-| [`../运行记录.md`](../运行记录.md) | 逐章实测记录（第 1–18 章） |
+| [`docs/onto-exec.md`](docs/onto-exec.md) | 动作表达式、幂等账本、审批与补偿（35 步实测） |
+| [`../运行记录.md`](../运行记录.md) | 逐章实测记录（第 1–19 章） |
 | [`../evidence/`](../evidence/) | 原始请求响应与前端截屏 |
 
 ## 开发与扩展
@@ -266,6 +267,7 @@ cargo check -p onto-store --features postgres,mysql,nebula --all-targets    # �
 │   ├── assets/              Logo、Banner、功能架构图、前端截屏
 │   ├── idempotency-test.md
 │   ├── onto-api.md
+│   ├── onto-exec.md
 │   ├── react-frontend.md
 │   └── rust-port.md
 ├── integrations/
@@ -275,7 +277,8 @@ cargo check -p onto-store --features postgres,mysql,nebula --all-targets    # �
 │   └── crates/
 │       ├── onto-core/       本体模型、结构校验、版本与影响面
 │       ├── onto-store/      Backend trait + SQLite/PostgreSQL/MySQL/NebulaGraph
-│       └── onto-api/        axum REST（本体/实例/关系/血缘）+ 可执行入口
+│       ├── onto-exec/       动作表达式、幂等执行账本、审批与补偿
+│       └── onto-api/        axum REST（本体/实例/关系/动作/审批）+ 可执行入口
 ├── rust/
 │   └── build-ngl-rs/        rust-anything 移植单元（gate 通过）
 ├── src/                     业务域本体：对象、动作、视图、权限、种子数据
@@ -293,7 +296,8 @@ cargo check -p onto-store --features postgres,mysql,nebula --all-targets    # �
 - [ ] PostgreSQL / MySQL / NebulaGraph 连库实测
 - [x] `onto-api`：axum REST（本体/版本差异、实例、关系遍历、血缘），6 接口测试 + 26 步实测
 - [ ] React 前端切到 onto 新服务（依赖 `onto-exec`）
-- [ ] `onto-exec`：函数、Action、执行中心、审批
+- [x] `onto-exec` 阶段一：动作表达式、幂等执行账本、审批锁与批准写回、原路补偿
+- [ ] `onto-exec` 阶段二：函数库、批量执行、执行中心页面；`onto-auth` 接入真实身份后再切 React 工作台
 - [ ] `onto-ingest`：数据源、映射、抽取、实体对齐
 - [ ] `onto-auth`：组织、角色、权限、审计
 - [ ] 多级会签、超时升级、补偿失败重试队列

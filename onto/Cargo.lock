@@ -1147,6 +1147,7 @@ dependencies = [
  "axum",
  "http-body-util",
  "onto-core",
+ "onto-exec",
  "onto-store",
  "serde",
  "serde_json",
@@ -1158,6 +1159,17 @@ dependencies = [
 name = "onto-core"
 version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "onto-exec"
+version = "0.1.0"
+dependencies = [
+ "onto-core",
+ "onto-store",
+ "rusqlite",
  "serde",
  "serde_json",
 ]

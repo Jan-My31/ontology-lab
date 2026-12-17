@@ -8,9 +8,9 @@
 | --- | --- | --- |
 | 本体建模（对象类型、属性、关系、约束、枚举、术语） | `onto-core` | 已实现：模型 + 结构校验 + 实例字段校验（14 单测 + 1 文档测试） |
 | 治理：版本与变更影响 | `onto-core::version` | 已实现：差异、破坏性判定、影响面 |
-| 对象与知识服务（实例、关系、as-of 遍历、血缘、REST） | `onto-store` + `onto-api` | 已实现：Backend trait + SQLite 实测 11 例，PostgreSQL / MySQL / NebulaGraph 编译通过；REST 6 接口测试 + 26 步真实请求实测 |
+| 对象与知识服务（实例、关系、as-of 遍历、血缘、REST） | `onto-store` + `onto-api` | 已实现：Backend trait + SQLite 实测 11 例，PostgreSQL / MySQL / NebulaGraph 编译通过；REST 11 接口测试 + 真实请求实测 |
 | 数据集成与知识构建（数据源、映射、抽取、实体对齐、血缘） | `onto-ingest` | 未开始（关系与来源写入已由 `onto-store` 提供） |
-| 业务逻辑与执行（函数、Action、执行中心、审批） | `onto-exec` | 未开始（order-lab 已有 TypeScript 版执行账本可作参照） |
+| 业务逻辑与执行（动作表达式、幂等执行账本、审批、补偿） | `onto-exec` + `onto-api` | 阶段一已实现：动作定义/条件与赋值表达式、幂等回执、审批锁与批准写回、原路补偿；15 单测 + 5 HTTP 测试 + 35 步真实请求实测；函数库/批量执行/执行中心未做 |
 | 治理与平台管理（组织、角色、权限、审计） | `onto-auth` | 未开始（`onto-api` 目前无鉴权） |
 | 本体应用（问答、看板、场景推演） | 前端 + `onto-api` | 未开始（`onto-api` 已就绪，React 工作台尚未切换） |
 
@@ -18,9 +18,10 @@
 onto/
   Cargo.toml           工作区：onto-core / onto-store / onto-api
   crates/
-    onto-core/         模型、结构校验、版本差异与影响面
+    onto-core/         模型、结构校验、版本差异与影响面（含 ActionDef）
     onto-store/        Backend trait + SQL 方言（SQLite/PostgreSQL/MySQL）+ NebulaGraph
-    onto-api/          axum REST + 可执行入口
+    onto-exec/         动作表达式、幂等执行账本、审批与补偿
+    onto-api/          axum REST（本体/实例/关系/动作/回执/审批）+ 可执行入口
 ```
 
 ## 第一片：`onto-core`
@@ -49,12 +50,30 @@ onto/
 
 ```bash
 cd onto
-cargo test --workspace                                   # core 14 + 文档 1、store 11、api 6
+cargo test --workspace                                   # core 16 + 文档 1、store 11、exec 15、api 11
 cargo clippy --workspace --all-targets
-cargo run -p onto-api                                    # 默认 127.0.0.1:8787，ONTO_DB=onto.db
+cargo run -p onto-api                                    # 默认 127.0.0.1:8787，ONTO_DB=onto.db，ONTO_LEDGER=onto-exec.db
 ```
 
 接口清单、错误码表与 26 步真实请求记录见 [`../docs/onto-api.md`](../docs/onto-api.md)，原始请求响应在 `../../evidence/onto-api-flow.json`。
+
+## 第四片：`onto-exec`
+
+把 `onto-core::ActionDef` 执行成受控写入，账本独立一库（`ONTO_LEDGER`）：
+
+- `expr`：条件/赋值/审批触发共用的小表达式语言（成员访问、比较、逻辑短路、算术、`today()`、`daysBetween`、`len`、`coalesce`），带位置的语法错误与稳定求值错误
+- 执行：参数校验 → AI 治理（未暴露 403 / 需确认 428 不落笔）→ 幂等键（同键同参重放原回执、同键换参 409、已补偿 409、失败可重试且 attempts 累加）→ 前置条件 → 赋值 → 审批策略或直接写
+- 失败留痕：赋值失败与存储校验/冲突失败都先落 `failed` 回执，再原样返回错误
+- 审批：命中策略生成待审批单并锁记录（`PATCH`/`DELETE`/其他动作都 409 `RECORD_LOCKED`），批准由审批人代写并补回执，驳回释放锁
+- 补偿：按请求编号恢复改前值；当前值与回执写入值不一致 409 `COMPENSATION_CONFLICT`；重复补偿幂等；已补偿键不可重放
+
+```bash
+cd onto
+cargo test --workspace        # core 16、store 11、exec 15、api 11、文档 1
+ONTO_DB=onto.db ONTO_LEDGER=onto-exec.db cargo run -p onto-api
+```
+
+接口清单、错误码与 35 步实测见 [`../docs/onto-exec.md`](../docs/onto-exec.md)，证据在 `../../evidence/onto-exec-flow.json` 与 `onto-exec-restart.json`。
 
 ## 与 rust-anything 的分工
 
