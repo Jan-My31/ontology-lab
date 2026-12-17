@@ -1,0 +1,279 @@
+//! onto-core：本体核心。
+//!
+//! qOntology 的 Rust 复刻从这一层开始：对象类型、属性、关系、约束、枚举、术语的定义，
+//! 加上结构校验、实例字段校验、版本差异与影响面。纯数据 + 纯函数，不碰存储与网络。
+//!
+//! ```
+//! use onto_core::{model::*, validate};
+//! let onto = Ontology { id: "o1".into(), name: "订单交付".into(), version: "1.0.0".into(), ..Default::default() };
+//! assert!(validate::validate(&onto).is_empty());
+//! ```
+
+pub mod model;
+pub mod validate;
+pub mod version;
+
+pub use model::{
+    Cardinality, Constraint, ConstraintKind, DataType, EnumDef, EnumValue, ObjectType, Ontology,
+    Property, RelationType, Term,
+};
+pub use validate::{Issue, Severity, validate, validate_record};
+pub use version::{Change, ChangeKind, Diff, diff};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn prop(name: &str, data_type: DataType) -> Property {
+        Property {
+            name: name.into(),
+            label: name.into(),
+            data_type,
+            ..Default::default()
+        }
+    }
+
+    fn base() -> Ontology {
+        Ontology {
+            id: "onto_demo".into(),
+            name: "订单交付".into(),
+            version: "1.0.0".into(),
+            description: "最小可验本体".into(),
+            enums: vec![EnumDef {
+                id: "order_status".into(),
+                name: "订单状态".into(),
+                values: vec![
+                    EnumValue {
+                        value: "open".into(),
+                        label: "待排产".into(),
+                    },
+                    EnumValue {
+                        value: "in_production".into(),
+                        label: "生产中".into(),
+                    },
+                    EnumValue {
+                        value: "closed".into(),
+                        label: "已关闭".into(),
+                    },
+                ],
+            }],
+            object_types: vec![
+                ObjectType {
+                    id: "company".into(),
+                    name: "Company".into(),
+                    label: "客户".into(),
+                    properties: vec![prop("name", DataType::String)],
+                    ..Default::default()
+                },
+                ObjectType {
+                    id: "order".into(),
+                    name: "Order".into(),
+                    label: "订单".into(),
+                    properties: vec![
+                        Property {
+                            required: true,
+                            ..prop("name", DataType::String)
+                        },
+                        Property {
+                            required: true,
+                            enum_ref: Some("order_status".into()),
+                            ..prop("status", DataType::Enum)
+                        },
+                        Property {
+                            reference: Some("company".into()),
+                            ..prop("customer", DataType::Reference)
+                        },
+                        prop("promised_date", DataType::Date),
+                        prop("quantity", DataType::Integer),
+                    ],
+                    constraints: vec![Constraint {
+                        name: "quantity_positive".into(),
+                        kind: ConstraintKind::Range,
+                        property: Some("quantity".into()),
+                        expression: "quantity > 0".into(),
+                        message: "数量必须大于 0".into(),
+                    }],
+                    ..Default::default()
+                },
+            ],
+            relation_types: vec![RelationType {
+                id: "order_of_company".into(),
+                name: "orderOf".into(),
+                label: "属于客户".into(),
+                source: "order".into(),
+                target: "company".into(),
+                cardinality: Cardinality::ManyToOne,
+                properties: vec![prop("since", DataType::Date)],
+            }],
+            terms: vec![Term {
+                id: "t1".into(),
+                term: "承诺交付日".into(),
+                aliases: vec!["交期".into()],
+                definition: "对客户承诺的交付日期".into(),
+                element_ref: Some("property:order.promised_date".into()),
+            }],
+        }
+    }
+
+    #[test]
+    fn base_model_is_clean() {
+        assert_eq!(validate(&base()), vec![]);
+    }
+
+    #[test]
+    fn duplicate_property_and_unknown_enum_are_reported() {
+        let mut onto = base();
+        onto.object_types[1]
+            .properties
+            .push(prop("name", DataType::Text));
+        onto.object_types[1].properties[1].enum_ref = Some("nope".into());
+        let codes: Vec<String> = validate(&onto).into_iter().map(|i| i.code).collect();
+        assert!(codes.contains(&"duplicate_property".to_string()));
+        assert!(codes.contains(&"unknown_enum".to_string()));
+    }
+
+    #[test]
+    fn inheritance_cycle_is_reported() {
+        let mut onto = base();
+        onto.object_types[0].extends = Some("order".into());
+        onto.object_types[1].extends = Some("company".into());
+        let issues = validate(&onto);
+        assert!(issues.iter().any(|i| i.code == "inheritance_cycle"));
+    }
+
+    #[test]
+    fn term_pointing_to_missing_element_is_reported() {
+        let mut onto = base();
+        onto.terms[0].element_ref = Some("property:order.does_not_exist".into());
+        assert!(
+            validate(&onto)
+                .iter()
+                .any(|i| i.code == "term_points_to_nothing")
+        );
+    }
+
+    #[test]
+    fn constraint_without_message_is_only_a_warning() {
+        let mut onto = base();
+        onto.object_types[1].constraints[0].message = String::new();
+        let issues = validate(&onto);
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].severity, Severity::Warning);
+    }
+
+    #[test]
+    fn inherited_properties_are_overridden_by_child() {
+        let mut onto = base();
+        onto.object_types.push(ObjectType {
+            id: "rush_order".into(),
+            name: "RushOrder".into(),
+            extends: Some("order".into()),
+            properties: vec![Property {
+                label: "加急订单号".into(),
+                ..prop("name", DataType::String)
+            }],
+            ..Default::default()
+        });
+        let props = onto.effective_properties("rush_order");
+        let names: Vec<&str> = props.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["name", "status", "customer", "promised_date", "quantity"]
+        );
+        assert_eq!(props[0].label, "加急订单号");
+    }
+
+    #[test]
+    fn record_missing_required_field_is_rejected() {
+        let onto = base();
+        let record = json!({"status": "open", "customer": "c1"});
+        let issues = validate_record(&onto, "order", record.as_object().unwrap());
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.code == "required_missing" && i.path.ends_with(".name"))
+        );
+    }
+
+    #[test]
+    fn record_type_and_enum_mismatch_are_rejected() {
+        let onto = base();
+        let record = json!({"name": "SO-1", "status": "unknown", "customer": "c1", "quantity": "ten", "promised_date": "2027/02/10"});
+        let issues = validate_record(&onto, "order", record.as_object().unwrap());
+        let paths: Vec<&str> = issues.iter().map(|i| i.path.as_str()).collect();
+        assert!(paths.contains(&"record:order.status"));
+        assert!(paths.contains(&"record:order.quantity"));
+        assert!(paths.contains(&"record:order.promised_date"));
+    }
+
+    #[test]
+    fn unknown_record_field_is_a_warning() {
+        let onto = base();
+        let record = json!({"name": "SO-1", "status": "open", "customer": "c1", "extra": 1});
+        let issues = validate_record(&onto, "order", record.as_object().unwrap());
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].code, "unknown_property");
+        assert_eq!(issues[0].severity, Severity::Warning);
+    }
+
+    #[test]
+    fn clean_record_passes() {
+        let onto = base();
+        let record = json!({"name": "SO-1", "status": "open", "customer": "c1", "quantity": 10, "promised_date": "2027-02-10"});
+        assert_eq!(
+            validate_record(&onto, "order", record.as_object().unwrap()),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn adding_an_optional_property_is_not_breaking() {
+        let old = base();
+        let mut new = old.clone();
+        new.version = "1.1.0".into();
+        new.object_types[1]
+            .properties
+            .push(prop("note", DataType::Text));
+        let d = diff(&old, &new);
+        assert!(!d.breaking);
+        assert!(d.impacted.is_empty());
+        assert_eq!(d.changes.len(), 1);
+        assert_eq!(d.changes[0].kind, ChangeKind::Added);
+    }
+
+    #[test]
+    fn removing_a_property_is_breaking_and_impacts_dependents() {
+        let old = base();
+        let mut new = old.clone();
+        new.version = "2.0.0".into();
+        new.object_types[1]
+            .properties
+            .retain(|p| p.name != "customer");
+        let d = diff(&old, &new);
+        assert!(d.breaking);
+        assert_eq!(d.impacted, vec!["order".to_string()]);
+        assert!(
+            d.changes
+                .iter()
+                .any(|c| c.kind == ChangeKind::Removed && c.breaking)
+        );
+    }
+
+    #[test]
+    fn removing_an_enum_value_impacts_users_of_that_enum() {
+        let old = base();
+        let mut new = old.clone();
+        new.version = "2.0.0".into();
+        new.enums[0].values.retain(|v| v.value != "closed");
+        let d = diff(&old, &new);
+        assert!(d.breaking);
+        assert_eq!(d.impacted, vec!["order".to_string()]);
+    }
+
+    #[test]
+    fn identical_models_produce_no_changes() {
+        let onto = base();
+        assert!(diff(&onto, &onto.clone()).is_empty());
+    }
+}

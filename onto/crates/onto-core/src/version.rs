@@ -1,0 +1,442 @@
+//! 版本差异与影响面：两份本体之间改了什么、是否破坏兼容、哪些对象类型会被波及。
+//!
+//! 对应 qOntology 的「版本与变更影响：对比修改内容，检查依赖与兼容性，定位可能受影响的服务和应用」。
+
+use crate::model::{DataType, Ontology};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeKind {
+    Added,
+    Removed,
+    Changed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Change {
+    pub path: String,
+    pub kind: ChangeKind,
+    /// 破坏兼容：已存在的实例或调用方可能因此失败。
+    pub breaking: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Diff {
+    pub from_version: String,
+    pub to_version: String,
+    pub changes: Vec<Change>,
+    pub breaking: bool,
+    /// 被波及的对象类型 id（继承、引用、关系任一端指向了发生破坏性变化的元素）。
+    pub impacted: Vec<String>,
+}
+
+impl Diff {
+    pub fn is_empty(&self) -> bool {
+        self.changes.is_empty()
+    }
+}
+
+fn added(path: impl Into<String>, after: impl Into<String>, breaking: bool) -> Change {
+    Change {
+        path: path.into(),
+        kind: ChangeKind::Added,
+        breaking,
+        before: None,
+        after: Some(after.into()),
+    }
+}
+
+fn removed(path: impl Into<String>, before: impl Into<String>, breaking: bool) -> Change {
+    Change {
+        path: path.into(),
+        kind: ChangeKind::Removed,
+        breaking,
+        before: Some(before.into()),
+        after: None,
+    }
+}
+
+fn changed(
+    path: impl Into<String>,
+    before: impl Into<String>,
+    after: impl Into<String>,
+    breaking: bool,
+) -> Change {
+    Change {
+        path: path.into(),
+        kind: ChangeKind::Changed,
+        breaking,
+        before: Some(before.into()),
+        after: Some(after.into()),
+    }
+}
+
+fn type_key(data_type: DataType, enum_ref: &Option<String>, reference: &Option<String>) -> String {
+    match data_type {
+        DataType::Enum => format!("enum:{}", enum_ref.clone().unwrap_or_default()),
+        DataType::Reference => format!("reference:{}", reference.clone().unwrap_or_default()),
+        other => format!("{other:?}"),
+    }
+}
+
+/// 比较两份本体。`a` 是旧版，`b` 是新版。
+pub fn diff(a: &Ontology, b: &Ontology) -> Diff {
+    let mut changes = Vec::new();
+    let mut touched: BTreeSet<String> = BTreeSet::new();
+
+    diff_object_types(a, b, &mut changes, &mut touched);
+    diff_relations(a, b, &mut changes, &mut touched);
+    diff_enums(a, b, &mut changes, &mut touched);
+
+    let breaking = changes.iter().any(|c| c.breaking);
+    let impacted = if breaking {
+        impacted_object_types(b, &touched)
+    } else {
+        Vec::new()
+    };
+
+    Diff {
+        from_version: a.version.clone(),
+        to_version: b.version.clone(),
+        changes,
+        breaking,
+        impacted,
+    }
+}
+
+fn diff_object_types(
+    a: &Ontology,
+    b: &Ontology,
+    changes: &mut Vec<Change>,
+    touched: &mut BTreeSet<String>,
+) {
+    let old: BTreeMap<&str, _> = a.object_types.iter().map(|o| (o.id.as_str(), o)).collect();
+    let new: BTreeMap<&str, _> = b.object_types.iter().map(|o| (o.id.as_str(), o)).collect();
+
+    for (id, ot) in &new {
+        if !old.contains_key(id) {
+            changes.push(added(format!("object_type:{id}"), ot.name.clone(), false));
+        }
+    }
+    for (id, ot) in &old {
+        if !new.contains_key(id) {
+            changes.push(removed(format!("object_type:{id}"), ot.name.clone(), true));
+            touched.insert((*id).to_string());
+        }
+    }
+
+    for (id, new_ot) in &new {
+        let Some(old_ot) = old.get(id) else { continue };
+        let path = format!("object_type:{id}");
+
+        if old_ot.name != new_ot.name {
+            changes.push(changed(
+                format!("{path}.name"),
+                old_ot.name.clone(),
+                new_ot.name.clone(),
+                false,
+            ));
+        }
+        if old_ot.extends != new_ot.extends {
+            changes.push(changed(
+                format!("{path}.extends"),
+                old_ot.extends.clone().unwrap_or_default(),
+                new_ot.extends.clone().unwrap_or_default(),
+                true,
+            ));
+            touched.insert((*id).to_string());
+        }
+        if old_ot.interfaces != new_ot.interfaces {
+            changes.push(changed(
+                format!("{path}.interfaces"),
+                old_ot.interfaces.join(","),
+                new_ot.interfaces.join(","),
+                true,
+            ));
+            touched.insert((*id).to_string());
+        }
+        if old_ot.is_interface != new_ot.is_interface {
+            changes.push(changed(
+                format!("{path}.is_interface"),
+                old_ot.is_interface.to_string(),
+                new_ot.is_interface.to_string(),
+                true,
+            ));
+            touched.insert((*id).to_string());
+        }
+
+        let old_props: BTreeMap<&str, _> = old_ot
+            .properties
+            .iter()
+            .map(|p| (p.name.as_str(), p))
+            .collect();
+        let new_props: BTreeMap<&str, _> = new_ot
+            .properties
+            .iter()
+            .map(|p| (p.name.as_str(), p))
+            .collect();
+
+        for (name, p) in &new_props {
+            let ppath = format!("{path}.property:{name}");
+            match old_props.get(name) {
+                None => {
+                    changes.push(added(
+                        ppath,
+                        type_key(p.data_type, &p.enum_ref, &p.reference),
+                        p.required,
+                    ));
+                    if p.required {
+                        touched.insert((*id).to_string());
+                    }
+                }
+                Some(op) => {
+                    let (ot_key, nt_key) = (
+                        type_key(op.data_type, &op.enum_ref, &op.reference),
+                        type_key(p.data_type, &p.enum_ref, &p.reference),
+                    );
+                    if ot_key != nt_key {
+                        changes.push(changed(ppath.clone(), ot_key, nt_key, true));
+                        touched.insert((*id).to_string());
+                    }
+                    if op.required != p.required {
+                        changes.push(changed(
+                            format!("{ppath}.required"),
+                            op.required.to_string(),
+                            p.required.to_string(),
+                            p.required,
+                        ));
+                        if p.required {
+                            touched.insert((*id).to_string());
+                        }
+                    }
+                    if op.unique != p.unique {
+                        changes.push(changed(
+                            format!("{ppath}.unique"),
+                            op.unique.to_string(),
+                            p.unique.to_string(),
+                            p.unique,
+                        ));
+                        if p.unique {
+                            touched.insert((*id).to_string());
+                        }
+                    }
+                }
+            }
+        }
+        for (name, op) in &old_props {
+            if !new_props.contains_key(name) {
+                changes.push(removed(
+                    format!("{path}.property:{name}"),
+                    type_key(op.data_type, &op.enum_ref, &op.reference),
+                    true,
+                ));
+                touched.insert((*id).to_string());
+            }
+        }
+
+        let old_cons: BTreeMap<&str, _> = old_ot
+            .constraints
+            .iter()
+            .map(|c| (c.name.as_str(), c))
+            .collect();
+        let new_cons: BTreeMap<&str, _> = new_ot
+            .constraints
+            .iter()
+            .map(|c| (c.name.as_str(), c))
+            .collect();
+        for (name, c) in &new_cons {
+            let cpath = format!("{path}.constraint:{name}");
+            match old_cons.get(name) {
+                None => changes.push(added(cpath, format!("{:?}", c.kind), false)),
+                Some(oc) => {
+                    if oc.kind != c.kind
+                        || oc.expression != c.expression
+                        || oc.property != c.property
+                    {
+                        changes.push(changed(
+                            cpath,
+                            format!("{:?}:{}", oc.kind, oc.expression),
+                            format!("{:?}:{}", c.kind, c.expression),
+                            true,
+                        ));
+                        touched.insert((*id).to_string());
+                    }
+                }
+            }
+        }
+        for (name, oc) in &old_cons {
+            if !new_cons.contains_key(name) {
+                changes.push(removed(
+                    format!("{path}.constraint:{name}"),
+                    format!("{:?}", oc.kind),
+                    true,
+                ));
+                touched.insert((*id).to_string());
+            }
+        }
+    }
+}
+
+fn diff_relations(
+    a: &Ontology,
+    b: &Ontology,
+    changes: &mut Vec<Change>,
+    touched: &mut BTreeSet<String>,
+) {
+    let old: BTreeMap<&str, _> = a
+        .relation_types
+        .iter()
+        .map(|r| (r.id.as_str(), r))
+        .collect();
+    let new: BTreeMap<&str, _> = b
+        .relation_types
+        .iter()
+        .map(|r| (r.id.as_str(), r))
+        .collect();
+
+    for (id, r) in &new {
+        if !old.contains_key(id) {
+            changes.push(added(
+                format!("relation_type:{id}"),
+                format!("{}->{}", r.source, r.target),
+                false,
+            ));
+        }
+    }
+    for (id, r) in &old {
+        if !new.contains_key(id) {
+            changes.push(removed(
+                format!("relation_type:{id}"),
+                format!("{}->{}", r.source, r.target),
+                true,
+            ));
+            touched.insert(r.source.clone());
+            touched.insert(r.target.clone());
+        }
+    }
+    for (id, r) in &new {
+        let Some(or) = old.get(id) else { continue };
+        let path = format!("relation_type:{id}");
+        if or.source != r.source || or.target != r.target || or.cardinality != r.cardinality {
+            changes.push(changed(
+                format!("{path}.shape"),
+                format!("{}->{} {:?}", or.source, or.target, or.cardinality),
+                format!("{}->{} {:?}", r.source, r.target, r.cardinality),
+                true,
+            ));
+            touched.insert(r.source.clone());
+            touched.insert(r.target.clone());
+        }
+        let old_props: BTreeSet<&str> = or.properties.iter().map(|p| p.name.as_str()).collect();
+        let new_props: BTreeSet<&str> = r.properties.iter().map(|p| p.name.as_str()).collect();
+        for name in new_props.difference(&old_props) {
+            changes.push(added(
+                format!("{path}.property:{name}"),
+                String::new(),
+                false,
+            ));
+        }
+        for name in old_props.difference(&new_props) {
+            changes.push(removed(
+                format!("{path}.property:{name}"),
+                String::new(),
+                true,
+            ));
+            touched.insert(r.source.clone());
+            touched.insert(r.target.clone());
+        }
+    }
+}
+
+fn diff_enums(
+    a: &Ontology,
+    b: &Ontology,
+    changes: &mut Vec<Change>,
+    touched: &mut BTreeSet<String>,
+) {
+    let old: BTreeMap<&str, _> = a.enums.iter().map(|e| (e.id.as_str(), e)).collect();
+    let new: BTreeMap<&str, _> = b.enums.iter().map(|e| (e.id.as_str(), e)).collect();
+
+    for (id, e) in &new {
+        if !old.contains_key(id) {
+            changes.push(added(format!("enum:{id}"), e.name.clone(), false));
+        }
+    }
+    for (id, e) in &old {
+        if !new.contains_key(id) {
+            changes.push(removed(format!("enum:{id}"), e.name.clone(), true));
+            touched.insert(format!("enum:{id}"));
+        }
+    }
+    for (id, e) in &new {
+        let Some(oe) = old.get(id) else { continue };
+        let old_values: BTreeMap<&str, &str> = oe
+            .values
+            .iter()
+            .map(|v| (v.value.as_str(), v.label.as_str()))
+            .collect();
+        let new_values: BTreeMap<&str, &str> = e
+            .values
+            .iter()
+            .map(|v| (v.value.as_str(), v.label.as_str()))
+            .collect();
+        for value in new_values.keys() {
+            if !old_values.contains_key(value) {
+                changes.push(added(
+                    format!("enum:{id}.value:{value}"),
+                    String::new(),
+                    false,
+                ));
+            }
+        }
+        for value in old_values.keys() {
+            if !new_values.contains_key(value) {
+                changes.push(removed(
+                    format!("enum:{id}.value:{value}"),
+                    String::new(),
+                    true,
+                ));
+                touched.insert(format!("enum:{id}"));
+            }
+        }
+    }
+}
+
+/// 找出依赖了被破坏元素的对象类型：继承、引用属性、关系两端、枚举属性。
+fn impacted_object_types(onto: &Ontology, touched: &BTreeSet<String>) -> Vec<String> {
+    let mut out: BTreeSet<String> = BTreeSet::new();
+    for ot in &onto.object_types {
+        let mut hit = touched.contains(&ot.id);
+        if let Some(parent) = &ot.extends {
+            hit |= touched.contains(parent);
+        }
+        for iface in &ot.interfaces {
+            hit |= touched.contains(iface);
+        }
+        for p in &ot.properties {
+            if let Some(r) = &p.reference {
+                hit |= touched.contains(r);
+            }
+            if let Some(r) = &p.enum_ref {
+                hit |= touched.contains(&format!("enum:{r}"));
+            }
+        }
+        if hit {
+            out.insert(ot.id.clone());
+        }
+    }
+    for r in &onto.relation_types {
+        // 只有关系本身被改/删才把两端算进来；某一端类型自身的变化已由上面的循环覆盖
+        if touched.contains(&r.id) {
+            out.insert(r.source.clone());
+            out.insert(r.target.clone());
+        }
+    }
+    out.into_iter().collect()
+}
