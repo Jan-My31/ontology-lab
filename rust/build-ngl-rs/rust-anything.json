@@ -1,0 +1,73 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "../..",
+  "unit": "integrations/nebula-sync/graph-lib.mjs",
+  "language": "ts",
+  "kind": "napi",
+  "crate_name": "build-ngl-rs",
+  "exports": [
+    {
+      "name": "buildNgl",
+      "file": "integrations/nebula-sync/graph-lib.mjs",
+      "line": 49,
+      "params": [
+        {
+          "name": "arg0",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    }
+  ],
+  "classes": [],
+  "js_only": [
+    {
+      "name": "nqlString",
+      "file": "integrations/nebula-sync/graph-lib.mjs",
+      "line": 7,
+      "reason": "not hot in the profiled run; `go` ports one function"
+    },
+    {
+      "name": "nqlDate",
+      "file": "integrations/nebula-sync/graph-lib.mjs",
+      "line": 18,
+      "reason": "not hot in the profiled run; `go` ports one function"
+    },
+    {
+      "name": "personVid",
+      "file": "integrations/nebula-sync/graph-lib.mjs",
+      "line": 24,
+      "reason": "not hot in the profiled run; `go` ports one function"
+    },
+    {
+      "name": "orgVid",
+      "file": "integrations/nebula-sync/graph-lib.mjs",
+      "line": 28,
+      "reason": "not hot in the profiled run; `go` ports one function"
+    },
+    {
+      "name": "edgeRank",
+      "file": "integrations/nebula-sync/graph-lib.mjs",
+      "line": 34,
+      "reason": "not hot in the profiled run; `go` ports one function"
+    },
+    {
+      "name": "edgeStateOf",
+      "file": "integrations/nebula-sync/graph-lib.mjs",
+      "line": 90,
+      "reason": "not hot in the profiled run; `go` ports one function"
+    },
+    {
+      "name": "staleEdges",
+      "file": "integrations/nebula-sync/graph-lib.mjs",
+      "line": 103,
+      "reason": "not hot in the profiled run; `go` ports one function"
+    }
+  ]
+}

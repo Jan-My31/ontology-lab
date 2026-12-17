@@ -5,3 +5,7 @@ dist
 .DS_Store
 .env
 .env.*
+# rust-anything 移植 crate 的构建产物与负载快照
+rust/*/target/
+rust/*/*.node
+rust/*/test-inputs.jsonl

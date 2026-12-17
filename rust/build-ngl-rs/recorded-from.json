@@ -1,0 +1,66 @@
+{
+  "unit": "integrations/nebula-sync/graph-lib.mjs",
+  "files": 1,
+  "fingerprint": "9346c1ed140c4872",
+  "file_sha256": {
+    "integrations/nebula-sync/graph-lib.mjs": "08b04a24a2bc4a031c651aff6b55fe4105e1bbf166f567c85b0cb21fde787a51"
+  },
+  "closure": 2,
+  "loosened": {
+    "float_tolerance": null,
+    "ignore_key_order": false,
+    "messages": false,
+    "no_messages": false
+  },
+  "time_zone": {
+    "TZ": null,
+    "localtime": "Asia/Shanghai"
+  },
+  "locale": {
+    "LC_ALL": null,
+    "LC_CTYPE": null,
+    "LC_MESSAGES": null,
+    "LANG": "C.UTF-8"
+  },
+  "cases": 36,
+  "cases_hash": "6cc090f1daff7b1f",
+  "coverage": {
+    "lines": 105,
+    "reached": 88,
+    "files": [
+      {
+        "file": "integrations/nebula-sync/graph-lib.mjs",
+        "lines": 105,
+        "reached": 88,
+        "missed": "91-101, 104-109"
+      }
+    ]
+  },
+  "generated": 36,
+  "dropped": 0,
+  "inapplicable": 0,
+  "explored": [],
+  "sources": true,
+  "ran": [
+    "integrations/nebula-sync/graph-lib.mjs"
+  ],
+  "runtime": {
+    "program": "node",
+    "version": "v22.23.4",
+    "v8": "12.4.254.21-node.57",
+    "icu": "78.3",
+    "unicode": "17.0",
+    "tz": "2026e",
+    "cldr": "48.0",
+    "intl_locale": "en-US"
+  },
+  "invocation": {
+    "args": [
+      "record",
+      "rust/build-ngl-rs",
+      "--inputs",
+      "/tmp/ngl-inputs.jsonl"
+    ],
+    "cwd": "../.."
+  }
+}
