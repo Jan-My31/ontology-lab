@@ -1146,6 +1146,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "http-body-util",
+ "onto-auth",
  "onto-core",
  "onto-exec",
  "onto-store",
@@ -1153,6 +1154,15 @@ dependencies = [
  "serde_json",
  "tokio",
  "tower",
+]
+
+[[package]]
+name = "onto-auth"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

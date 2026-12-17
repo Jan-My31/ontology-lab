@@ -5,6 +5,8 @@
 //! 校验与唯一性都在 `onto-core` / `onto-store`，这一层只做路由、参数解包与错误码映射，
 //! 不复制任何业务规则。
 //!
+//! 组织/角色/成员与权限判定由 `onto-auth` 提供，接口在 `/api/auth/*`，独立 SQLite。
+//!
 //! 统一错误外壳：`{"error":{"code":"...","message":"...","issues":[...]}}`。
 
 use axum::extract::rejection::{JsonRejection, QueryRejection};
@@ -13,6 +15,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use onto_auth::{AuthError, AuthStore};
 use onto_core::{Diff, Issue, Ontology, Severity, diff};
 use onto_exec::ledger::{ApprovalRequest, Receipt};
 use onto_exec::{
@@ -32,10 +35,15 @@ pub type Shared<B> = Arc<Mutex<B>>;
 /// 共享执行器句柄（账本连接同样不是 `Sync`）。
 pub type SharedExec = Arc<Mutex<Executor>>;
 
-/// 路由状态：对象存储 + 动作执行器。加锁顺序固定为「先执行器、后存储」。
+/// 共享认证存储句柄（独立 SQLite，与存储、执行器互不嵌套加锁）。
+pub type SharedAuth = Arc<Mutex<AuthStore>>;
+
+/// 路由状态：对象存储 + 动作执行器 + 认证存储。加锁顺序固定为「先执行器、后存储」；
+/// auth 独立成锁，不在持有它时再锁存储/执行器，反之亦然。
 pub struct ApiState<B> {
     pub store: Shared<B>,
     pub exec: SharedExec,
+    pub auth: SharedAuth,
 }
 
 impl<B> Clone for ApiState<B> {
@@ -43,16 +51,17 @@ impl<B> Clone for ApiState<B> {
         Self {
             store: self.store.clone(),
             exec: self.exec.clone(),
+            auth: self.auth.clone(),
         }
     }
 }
 
 /// 路由表。`B` 是任意 [`Backend`] 实现，测试用内存 SQLite，生产换驱动即可。
-pub fn router<B>(store: Shared<B>, exec: SharedExec) -> Router
+pub fn router<B>(store: Shared<B>, exec: SharedExec, auth: SharedAuth) -> Router
 where
     B: Backend + Send + 'static,
 {
-    let state = ApiState { store, exec };
+    let state = ApiState { store, exec, auth };
     Router::new()
         .route("/health", get(health))
         .route("/api/ontologies", get(list_ontologies))
@@ -97,9 +106,43 @@ where
             "/api/ontologies/{id}/approvals/{aid}/reject",
             post(reject_action),
         )
+        // 认证：组织 / 角色 / 成员 / 权限判定（独立 SQLite）
+        .route(
+            "/api/auth/organizations",
+            get(auth_routes::list_orgs).post(auth_routes::create_org),
+        )
+        .route(
+            "/api/auth/organizations/{oid}",
+            get(auth_routes::get_org)
+                .patch(auth_routes::update_org)
+                .delete(auth_routes::delete_org),
+        )
+        .route(
+            "/api/auth/organizations/{oid}/roles",
+            get(auth_routes::list_roles).post(auth_routes::create_role),
+        )
+        .route(
+            "/api/auth/organizations/{oid}/roles/{rid}",
+            get(auth_routes::get_role)
+                .patch(auth_routes::update_role)
+                .delete(auth_routes::delete_role),
+        )
+        .route(
+            "/api/auth/organizations/{oid}/members",
+            get(auth_routes::list_members),
+        )
+        .route(
+            "/api/auth/organizations/{oid}/members/{actor}",
+            get(auth_routes::get_member)
+                .put(auth_routes::set_member_roles)
+                .delete(auth_routes::remove_member),
+        )
+        .route("/api/auth/check", post(auth_routes::check))
         .fallback(route_not_found)
         .with_state(state)
 }
+
+mod auth_routes;
 
 // ---------- 请求体 ----------
 
@@ -214,6 +257,16 @@ impl ApiError {
         }
     }
 
+    /// 把认证层错误透传成 HTTP 语义（状态码 + 稳定错误码 + 文案）。
+    pub fn from_auth(err: AuthError) -> Self {
+        Self {
+            status: StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            code: err.code,
+            message: err.message,
+            issues: Vec::new(),
+        }
+    }
+
     /// 把存储层错误映射成 HTTP 语义：校验 422、非法输入 400、找不到 404、冲突 409、底层 500。
     pub fn from_store(err: StoreError) -> Self {
         match err {
@@ -267,7 +320,9 @@ async fn route_not_found(uri: axum::http::Uri) -> ApiError {
 
 // ---------- 解包助手 ----------
 
-fn body_json<T: DeserializeOwned>(body: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
+pub(crate) fn body_json<T: DeserializeOwned>(
+    body: Result<Json<T>, JsonRejection>,
+) -> Result<T, ApiError> {
     body.map(|Json(v)| v)
         .map_err(|rej| ApiError::new(StatusCode::BAD_REQUEST, "INVALID_JSON", rej.body_text()))
 }
@@ -280,7 +335,7 @@ fn query_params<T: DeserializeOwned>(
         .map_err(|rej| ApiError::new(StatusCode::BAD_REQUEST, "INVALID_QUERY", rej.body_text()))
 }
 
-fn lock<'a, B>(state: &'a Shared<B>) -> Result<MutexGuard<'a, B>, ApiError> {
+pub(crate) fn lock<'a, B>(state: &'a Shared<B>) -> Result<MutexGuard<'a, B>, ApiError> {
     state.lock().map_err(|_| {
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,

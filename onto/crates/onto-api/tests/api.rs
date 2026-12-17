@@ -6,6 +6,7 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use onto_api::router;
+use onto_auth::AuthStore;
 use onto_exec::Executor;
 use onto_exec::ledger::Ledger;
 use onto_store::sql::{SqlStore, Sqlite};
@@ -16,7 +17,12 @@ use tower::ServiceExt;
 fn app() -> Router {
     let store = SqlStore::new(Sqlite::open(":memory:").unwrap()).unwrap();
     let exec = Executor::new(Ledger::open(":memory:").unwrap());
-    router(Arc::new(Mutex::new(store)), Arc::new(Mutex::new(exec)))
+    let auth = AuthStore::open(":memory:").unwrap();
+    router(
+        Arc::new(Mutex::new(store)),
+        Arc::new(Mutex::new(exec)),
+        Arc::new(Mutex::new(auth)),
+    )
 }
 
 async fn send(app: &Router, method: Method, uri: &str, body: Option<Value>) -> (StatusCode, Value) {

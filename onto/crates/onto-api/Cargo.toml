@@ -10,6 +10,7 @@ description = "本体服务 HTTP 接口：本体模型与版本差异、对象�
 onto-core = { path = "../onto-core" }
 onto-store = { path = "../onto-store" }
 onto-exec = { path = "../onto-exec" }
+onto-auth = { path = "../onto-auth" }
 axum.workspace = true
 tokio.workspace = true
 serde.workspace = true

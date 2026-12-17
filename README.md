@@ -1,33 +1,33 @@
-<p align="center">
-  <img src="docs/assets/banner.svg" alt="Ontology Lab" width="100%">
+<p align="center">  
+  <img src="docs/assets/banner.svg" alt="Ontology Lab" width="100%">  
 </p>
 
-<p align="center">
-  <img src="docs/assets/logo.svg" alt="Logo" width="84">
+<p align="center">  
+  <img src="docs/assets/logo.svg" alt="Logo" width="84">  
 </p>
 
-<p align="center">
- <img src="https://img.shields.io/badge/Rust-1.97+-orange.svg" alt="Rust">
- <img src="https://img.shields.io/badge/React-19-blue.svg" alt="React">
- <img src="https://img.shields.io/badge/TypeScript-5-3178c6.svg" alt="TypeScript">
- <img src="https://img.shields.io/badge/ObjectStack-19-15507a.svg" alt="ObjectStack">
- <img src="https://img.shields.io/badge/storage-SQLite%20%7C%20PostgreSQL%20%7C%20MySQL%20%7C%20NebulaGraph-1f8fc0.svg" alt="Storage">
- <img src="https://img.shields.io/badge/status-experimental-amber.svg" alt="Status">
- <img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License">
+<p align="center">  
+ <img src="https://img.shields.io/badge/Rust-1.97+-orange.svg" alt="Rust">  
+ <img src="https://img.shields.io/badge/React-19-blue.svg" alt="React">  
+ <img src="https://img.shields.io/badge/TypeScript-5-3178c6.svg" alt="TypeScript">  
+ <img src="https://img.shields.io/badge/ObjectStack-19-15507a.svg" alt="ObjectStack">  
+ <img src="https://img.shields.io/badge/storage-SQLite%20%7C%20PostgreSQL%20%7C%20MySQL%20%7C%20NebulaGraph-1f8fc0.svg" alt="Storage">  
+ <img src="https://img.shields.io/badge/status-experimental-amber.svg" alt="Status">  
+ <img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License">  
 </p>
 
-<p align="center">
-  📖简体中文
+<p align="center">  
+  📖简体中文  
 </p>
 
-<p align="center">
-  <a href="#平台简介">平台简介</a> ·
-  <a href="#快速开始">快速开始</a> ·
-  <a href="#系统配图">系统配图</a> ·
-  <a href="#功能架构">功能架构</a> ·
-  <a href="#能力概览">能力概览</a> ·
-  <a href="#开发与扩展">开发与扩展</a> ·
-  <a href="#路线图">路线图</a>
+<p align="center">  
+  [平台简介](#平台简介) ·  
+  [快速开始](#快速开始) ·  
+  [系统配图](#系统配图) ·  
+  [功能架构](#功能架构) ·  
+  [能力概览](#能力概览) ·  
+  [开发与扩展](#开发与扩展) ·  
+  [路线图](#路线图)  
 </p>
 
 ## 平台简介
@@ -71,40 +71,23 @@ Ontology Lab 是一套跑在本机的**本体平台实验台**：用一条真实
 
 以订单交付为例，你可以这样组织自己的业务：
 
-| 围绕订单组织什么 | 如何表达或实现 |
-| --- | --- |
-| **业务定义** | 定义订单、客户、产品、生产计划与产线，描述订单号、承诺交付日、风险与关联计划。 |
-| **真实数据** | 把 ERP 订单表与 Nebula 任职关系同步进来，保留属性与关系的来源。 |
+| 围绕订单组织什么  | 如何表达或实现                                             |
+| --------- | --------------------------------------------------- |
+| **业务定义**  | 定义订单、客户、产品、生产计划与产线，描述订单号、承诺交付日、风险与关联计划。             |
+| **真实数据**  | 把 ERP 订单表与 Nebula 任职关系同步进来，保留属性与关系的来源。              |
 | **查询与计算** | 查存在未关闭计划的订单，按 as-of 日期查谁在任，用 `days_left` 公式字段算剩余天数。 |
-| **业务动作** | 把改期封装为带幂等键的 Action，超 14 天走审批，在执行账本里追踪参数、状态、结果与回执。 |
+| **业务动作**  | 把改期封装为带幂等键的 Action，超 14 天走审批，在执行账本里追踪参数、状态、结果与回执。   |
 
 这套对象模型和业务能力可以同时供业务页面、外部应用与智能体使用。
 
 ## 系统配图
 
-<table>
-<tr>
-<td align="center"><img src="docs/assets/screenshots/01-login.png" alt="登录" width="440"><br><sub>登录 · 会话 cookie</sub></td>
-<td align="center"><img src="docs/assets/screenshots/02-orders.png" alt="订单交付列表" width="440"><br><sub>订单交付 · 状态页签与搜索</sub></td>
-</tr>
-<tr>
-<td align="center"><img src="docs/assets/screenshots/03-detail.png" alt="订单详情与三张动作卡" width="440"><br><sub>订单详情 · 三张动作卡 + 生产计划 + 本单回执</sub></td>
-<td align="center"><img src="docs/assets/screenshots/04-change-ok.png" alt="幂等改期成功回执" width="440"><br><sub>幂等改期 · 成功回执与外部回执号</sub></td>
-</tr>
-<tr>
-<td align="center"><img src="docs/assets/screenshots/05-compensated.png" alt="补偿撤销改期" width="440"><br><sub>补偿撤销 · 订单恢复改前承诺日</sub></td>
-<td align="center"><img src="docs/assets/screenshots/06-receipts.png" alt="执行回执账本" width="440"><br><sub>执行回执 · 状态页签与补偿原因</sub></td>
-</tr>
-<tr>
-<td align="center"><img src="docs/assets/screenshots/07-approvals.png" alt="延期审批" width="440"><br><sub>延期审批 · 待审批排前，展示申请时快照</sub></td>
-<td align="center"><img src="docs/assets/screenshots/03-detail.png" alt="交付工作台" width="440"><br><sub>承诺交付日大字块与剩余天数</sub></td>
-</tr>
-</table>
+<table><tr><td><img src="docs/assets/screenshots/01-login.png" alt="登录" data-type="Image"><p>登录 · 会话 cookie</p></td><td><img src="docs/assets/screenshots/02-orders.png" alt="订单交付列表" data-type="Image"><p>订单交付 · 状态页签与搜索</p></td></tr><tr><td><img src="docs/assets/screenshots/03-detail.png" alt="订单详情与三张动作卡" data-type="Image"><p>订单详情 · 三张动作卡 + 生产计划 + 本单回执</p></td><td><img src="docs/assets/screenshots/04-change-ok.png" alt="幂等改期成功回执" data-type="Image"><p>幂等改期 · 成功回执与外部回执号</p></td></tr><tr><td><img src="docs/assets/screenshots/05-compensated.png" alt="补偿撤销改期" data-type="Image"><p>补偿撤销 · 订单恢复改前承诺日</p></td><td><img src="docs/assets/screenshots/06-receipts.png" alt="执行回执账本" data-type="Image"><p>执行回执 · 状态页签与补偿原因</p></td></tr><tr><td><img src="docs/assets/screenshots/07-approvals.png" alt="延期审批" data-type="Image"><p>延期审批 · 待审批排前，展示申请时快照</p></td><td><img src="docs/assets/screenshots/03-detail.png" alt="交付工作台" data-type="Image"><p>承诺交付日大字块与剩余天数</p></td></tr></table>
 
 ## 功能架构
 
-<p align="center">
-  <img src="docs/assets/architecture.svg" alt="功能架构" width="100%">
+<p align="center">  
+  <img src="docs/assets/architecture.svg" alt="功能架构" width="100%">  
 </p>
 
 ## 快速开始
@@ -143,12 +126,12 @@ http://localhost:3002/_console/
 
 `onto-store` 的后端可切换，调用方只认 `Backend` trait：
 
-| 后端 | 启用方式 | 连接 |
-| --- | --- | --- |
-| SQLite（默认） | 默认 feature `sqlite` | `Sqlite::open("onto.db")` 或 `":memory:"` |
-| PostgreSQL | `--features postgres` | `postgres://user:pass@host:5432/db` |
-| MySQL | `--features mysql` | `mysql://user:pass@host:3306/db` |
-| NebulaGraph | `--features nebula` | nebula-http-gateway 地址 + space 名 |
+| 后端          | 启用方式                  | 连接                                       |
+| ----------- | --------------------- | ---------------------------------------- |
+| SQLite（默认）  | 默认 feature `sqlite`   | `Sqlite::open("onto.db")` 或 `":memory:"` |
+| PostgreSQL  | `--features postgres` | `postgres://user:pass@host:5432/db`      |
+| MySQL       | `--features mysql`    | `mysql://user:pass@host:3306/db`         |
+| NebulaGraph | `--features nebula`   | nebula-http-gateway 地址 + space 名         |
 
 ```bash
 cd onto
@@ -156,18 +139,18 @@ cargo test --workspace                                                       # o
 cargo check -p onto-store --features postgres,mysql,nebula --all-targets    # 其余后端编译检查
 ```
 
-> 拉不到 crates.io 时改用国内镜像：
+> 拉不到 crates.io 时改用国内镜像：  
 > `--config 'source.crates-io.replace-with="rsproxy"' --config 'source.rsproxy.registry="sparse+https://rsproxy.cn/index/"'`
 
 ## 里面有什么
 
-| 场景 | 对象 | 看点 |
-| --- | --- | --- |
-| 订单交付 | Order / Company / Product / ProductionPlan / ProductionLine | 五对象四关系、`days_left` 公式字段、改期动作、关闭后锁日期 |
-| 组织与任职 | Person / Organization / Appointment | 任职带 `valid_from` / `valid_to`，按 as-of 日期查谁在任 |
-| 审批 | Order 上的 `requested_date` / `delivery_approval` + 一条流程 | 延期超 14 天必须申请，批准后流程写承诺日期；审批人是岗位不是人 |
-| 授权 | `order_lab_delivery_owner` 权限集 + `order_lab_delivery_head` 岗位 | 默认集只读，改承诺要持岗；岗位同时充当审批人 |
-| 执行账本 | Action Receipt（请求编号唯一） | 幂等改期按 `request_key` 重放返回原回执；失败留痕；补偿回滚并校验冲突 |
+| 场景    | 对象                                                            | 看点                                           |
+| ----- | ------------------------------------------------------------- | -------------------------------------------- |
+| 订单交付  | Order / Company / Product / ProductionPlan / ProductionLine   | 五对象四关系、`days_left` 公式字段、改期动作、关闭后锁日期          |
+| 组织与任职 | Person / Organization / Appointment                           | 任职带 `valid_from` / `valid_to`，按 as-of 日期查谁在任 |
+| 审批    | Order 上的 `requested_date` / `delivery_approval` + 一条流程        | 延期超 14 天必须申请，批准后流程写承诺日期；审批人是岗位不是人            |
+| 授权    | `order_lab_delivery_owner` 权限集 + `order_lab_delivery_head` 岗位 | 默认集只读，改承诺要持岗；岗位同时充当审批人                       |
+| 执行账本  | Action Receipt（请求编号唯一）                                        | 幂等改期按 `request_key` 重放返回原回执；失败留痕；补偿回滚并校验冲突   |
 
 十一个对象、七十四个字段、四个动作、一条审批流程、三个权限集、一个岗位，手写九百多行。
 
@@ -180,15 +163,15 @@ cargo check -p onto-store --features postgres,mysql,nebula --all-targets    # �
 
 ## 能力概览
 
-| 能力模块 | 主要功能 | 落地位置 | 状态 |
-| --- | --- | --- | --- |
-| **工作空间与资产管理** | 统一管理项目、本体空间和业务资料；术语、属性、类型、枚举、模型可跨项目引用。 | `onto-core`（术语、枚举、接口契约） | 部分 |
-| **本体建模** | 把业务对象、属性、关系、接口契约和约束写进可验证的本体模型；结构验证发现遗漏，导入导出复用模型。 | `onto-core::model` / `validate` | 已实现 |
-| **数据集成与知识构建** | 数据源连接、数据集映射、知识抽取、实体对齐、冲突处理、质量校验与来源追踪。 | `onto-store` 血缘；`integrations/`；`onto-ingest` 未开始 | 部分 |
-| **对象与知识服务** | 对象搜索、详情、关系与图谱探索；通过 REST API、SDK、MCP 提供服务。 | `onto-store`（实例、关系、as-of）；`onto-api`（axum REST：本体/版本差异、实例、关系、血缘、动作执行/回执/审批）；搜索索引与 MCP 未做 | 部分 |
-| **业务逻辑与执行** | 用函数配置计算、指标、规则和 Action，支持测试、批量执行、审批和自动化，在执行中心追踪参数、状态、结果及外部回执。 | `src/actions` 动作账本与审批（ObjectStack 侧）；`onto-exec`（Rust）：函数库、动作表达式、幂等执行账本、审批锁与批准写回、原路补偿、批量执行（阶段一/二） | 部分 |
-| **本体应用** | 用同一套本体构建业务页面、看板与智能体，把对象列表、详情、表单与授权 Action 组合。 | `web/`（React 交付工作台） | 部分 |
-| **治理与平台管理** | 组织、角色、资源权限与敏感数据控制贯穿建模、发布与运行；变更影响可检查、运行可审计。 | `onto-core::version`（版本与影响面）+ `onto-api` 差异接口；`onto-auth` 未开始 | 部分 |
+| 能力模块          | 主要功能                                                         | 落地位置                                                                                              | 状态  |
+| ------------- | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------- | --- |
+| **工作空间与资产管理** | 统一管理项目、本体空间和业务资料；术语、属性、类型、枚举、模型可跨项目引用。                       | `onto-core`（术语、枚举、接口契约）                                                                           | 部分  |
+| **本体建模**      | 把业务对象、属性、关系、接口契约和约束写进可验证的本体模型；结构验证发现遗漏，导入导出复用模型。             | `onto-core::model` / `validate`                                                                   | 已实现 |
+| **数据集成与知识构建** | 数据源连接、数据集映射、知识抽取、实体对齐、冲突处理、质量校验与来源追踪。                        | `onto-store` 血缘；`integrations/`；`onto-ingest` 未开始                                                 | 部分  |
+| **对象与知识服务**   | 对象搜索、详情、关系与图谱探索；通过 REST API、SDK、MCP 提供服务。                    | `onto-store`（实例、关系、as-of）；`onto-api`（axum REST：本体/版本差异、实例、关系、血缘、动作执行/回执/审批）；搜索索引与 MCP 未做          | 部分  |
+| **业务逻辑与执行**   | 用函数配置计算、指标、规则和 Action，支持测试、批量执行、审批和自动化，在执行中心追踪参数、状态、结果及外部回执。 | `src/actions` 动作账本与审批（ObjectStack 侧）；`onto-exec`（Rust）：函数库、动作表达式、幂等执行账本、审批锁与批准写回、原路补偿、批量执行（阶段一/二） | 部分  |
+| **本体应用**      | 用同一套本体构建业务页面、看板与智能体，把对象列表、详情、表单与授权 Action 组合。                | `web/`（React 交付工作台）                                                                               | 部分  |
+| **治理与平台管理**   | 组织、角色、资源权限与敏感数据控制贯穿建模、发布与运行；变更影响可检查、运行可审计。                   | `onto-core::version`（版本与影响面）+ `onto-api` 差异接口；`onto-auth`（Rust）：组织/角色/成员/权限模式判定 + `/api/auth/*`（一期，55 步实测）；登录会话、执行强制鉴权与审计未做 | 部分  |
 
 ## 定义业务语义
 
@@ -221,11 +204,11 @@ cargo check -p onto-store --features postgres,mysql,nebula --all-targets    # �
 
 业务动作带参数、前置条件与执行授权：超过 14 天的顺延只能申请延期，批准后由流程写入承诺日期；改期带唯一请求编号，重放返回首次回执、不再写订单；失败先落 `failed` 回执再原样报错；可按请求编号补偿撤销，订单恢复改前承诺日。
 
-| 接入方式 | 使用范围 | 状态 |
-| --- | --- | --- |
-| **REST API** | 在已有应用中查询对象、遍历关系和调用预定义动作（`order-lab` 的 ObjectStack REST；`onto` 自研 axum REST 覆盖本体/实例/关系/血缘/动作/审批） | 可用 |
-| **MCP** | 向智能体提供对象查询与受控动作 | 规划 |
-| **React 工作台** | 订单列表、订单详情三张动作卡、执行回执、延期审批 | 可用 |
+| 接入方式          | 使用范围                                                                                            | 状态 |
+| ------------- | ----------------------------------------------------------------------------------------------- | -- |
+| **REST API**  | 在已有应用中查询对象、遍历关系和调用预定义动作（`order-lab` 的 ObjectStack REST；`onto` 自研 axum REST 覆盖本体/实例/关系/血缘/动作/审批） | 可用 |
+| **MCP**       | 向智能体提供对象查询与受控动作                                                                                 | 规划 |
+| **React 工作台** | 订单列表、订单详情三张动作卡、执行回执、延期审批                                                                        | 可用 |
 
 ## 持续治理模型、数据与执行
 
@@ -238,17 +221,19 @@ cargo check -p onto-store --features postgres,mysql,nebula --all-targets    # �
 
 ## 实测与证据
 
-| 文档 | 内容 |
-| --- | --- |
-| [`docs/import-test.md`](docs/import-test.md) | 导入逐行校验、权限与授权矩阵 |
-| [`docs/approval-test.md`](docs/approval-test.md) | 审批流程与记录锁 |
-| [`docs/idempotency-test.md`](docs/idempotency-test.md) | 动作幂等与副作用补偿（12 步实测） |
-| [`docs/react-frontend.md`](docs/react-frontend.md) | React 工作台与接口外壳说明 |
-| [`docs/rust-port.md`](docs/rust-port.md) | rust-anything 移植 `buildNgl` 的全过程与性能结论 |
-| [`docs/onto-api.md`](docs/onto-api.md) | onto-api 接口清单、错误码与 26 步真实请求实测 |
-| [`docs/onto-exec.md`](docs/onto-exec.md) | 动作表达式、函数库、幂等账本、审批与补偿、批量执行（35+31 步实测） |
-| [`../运行记录.md`](../运行记录.md) | 逐章实测记录（第 1–20 章） |
-| [`../evidence/`](../evidence/) | 原始请求响应与前端截屏 |
+| 文档                                                     | 内容                                    |
+| ------------------------------------------------------ | ------------------------------------- |
+| [`docs/import-test.md`](docs/import-test.md)           | 导入逐行校验、权限与授权矩阵                        |
+| [`docs/approval-test.md`](docs/approval-test.md)       | 审批流程与记录锁                              |
+| [`docs/idempotency-test.md`](docs/idempotency-test.md) | 动作幂等与副作用补偿（12 步实测）                    |
+| [`docs/react-frontend.md`](docs/react-frontend.md)     | React 工作台与接口外壳说明                      |
+| [`docs/rust-port.md`](docs/rust-port.md)               | rust-anything 移植 `buildNgl` 的全过程与性能结论 |
+| [`docs/onto-api.md`](docs/onto-api.md)                 | onto-api 接口清单、错误码与 26 步真实请求实测         |
+| [`docs/onto-exec.md`](docs/onto-exec.md)               | 动作表达式、函数库、幂等账本、审批与补偿、批量执行（35+31 步实测）  |
+| [`docs/onto-auth.md`](docs/onto-auth.md)               | 组织、角色、成员与权限模式判定（55 步实测 + 重启核对） |
+| [`../运行记录.md`](../运行记录.md)                             | 逐章实测记录（第 1–21 章）                      |
+| [`../evidence/`](../evidence/)                         | 原始请求响应与前端截屏                           |
+
 
 ## 开发与扩展
 
@@ -268,6 +253,7 @@ cargo check -p onto-store --features postgres,mysql,nebula --all-targets    # �
 │   ├── idempotency-test.md
 │   ├── onto-api.md
 │   ├── onto-exec.md
+│   ├── onto-auth.md
 │   ├── react-frontend.md
 │   └── rust-port.md
 ├── integrations/
@@ -277,8 +263,9 @@ cargo check -p onto-store --features postgres,mysql,nebula --all-targets    # �
 │   └── crates/
 │       ├── onto-core/       本体模型、结构校验、版本与影响面
 │       ├── onto-store/      Backend trait + SQLite/PostgreSQL/MySQL/NebulaGraph
-│       ├── onto-exec/       动作表达式、幂等执行账本、审批与补偿
-│       └── onto-api/        axum REST（本体/实例/关系/动作/审批）+ 可执行入口
+│       ├── onto-exec/       动作表达式、函数库、幂等执行账本、审批与补偿、批量执行
+│       ├── onto-auth/       组织、角色、成员与权限模式判定（独立 SQLite）
+│       └── onto-api/        axum REST（本体/实例/关系/动作/审批/认证）+ 可执行入口
 ├── rust/
 │   └── build-ngl-rs/        rust-anything 移植单元（gate 通过）
 ├── src/                     业务域本体：对象、动作、视图、权限、种子数据
@@ -300,7 +287,8 @@ cargo check -p onto-store --features postgres,mysql,nebula --all-targets    # �
 - [x] `onto-exec` 阶段二：函数库（表达式调用与静态校验）、批量执行（逐条幂等、部分失败可观测）
 - [ ] 执行中心页面、外部调用与补偿重试队列；`onto-auth` 接入真实身份后再切 React 工作台
 - [ ] `onto-ingest`：数据源、映射、抽取、实体对齐
-- [ ] `onto-auth`：组织、角色、权限、审计
+- [x] `onto-auth` 一期：组织、角色、成员绑定、权限模式判定 + `/api/auth/*`（55 步实测）
+- [ ] `onto-auth` 二期：登录会话与令牌、执行接口强制鉴权、审计日志、角色继承与条件权限
 - [ ] 多级会签、超时升级、补偿失败重试队列
 - [ ] 压测与 Schema 变更影响面分析
 

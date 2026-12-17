@@ -11,17 +11,18 @@
 | 对象与知识服务（实例、关系、as-of 遍历、血缘、REST） | `onto-store` + `onto-api` | 已实现：Backend trait + SQLite 实测 11 例，PostgreSQL / MySQL / NebulaGraph 编译通过；REST 11 接口测试 + 真实请求实测 |
 | 数据集成与知识构建（数据源、映射、抽取、实体对齐、血缘） | `onto-ingest` | 未开始（关系与来源写入已由 `onto-store` 提供） |
 | 业务逻辑与执行（函数库、动作表达式、幂等执行账本、审批、补偿、批量执行） | `onto-exec` + `onto-api` | 阶段一/二已实现：函数库、动作定义/条件与赋值表达式、幂等回执、审批锁与批准写回、原路补偿、批量执行；20 单测 + 7 HTTP 测试 + 35+31 步真实请求实测；执行中心页面/外部调用/补偿重试队列未做 |
-| 治理与平台管理（组织、角色、权限、审计） | `onto-auth` | 未开始（`onto-api` 目前无鉴权） |
+| 治理与平台管理（组织、角色、权限、审计） | `onto-auth` + `onto-api` | 一期已实现：组织/角色/成员绑定/权限模式判定 + `/api/auth/*`；19 单测 + 6 HTTP 测试 + 55 步真实请求实测；登录会话、执行接口强制鉴权、审计未做 |
 | 本体应用（问答、看板、场景推演） | 前端 + `onto-api` | 未开始（`onto-api` 已就绪，React 工作台尚未切换） |
 
 ```
 onto/
-  Cargo.toml           工作区：onto-core / onto-store / onto-exec / onto-api
+  Cargo.toml           工作区：onto-core / onto-store / onto-exec / onto-auth / onto-api
   crates/
-    onto-core/         模型、结构校验、版本差异与影响面（含 ActionDef）
+    onto-core/         模型、结构校验、版本差异与影响面（含 ActionDef、FunctionDef）
     onto-store/        Backend trait + SQL 方言（SQLite/PostgreSQL/MySQL）+ NebulaGraph
-    onto-exec/         动作表达式、幂等执行账本、审批与补偿
-    onto-api/          axum REST（本体/实例/关系/动作/回执/审批）+ 可执行入口
+    onto-exec/         动作表达式、函数库、幂等执行账本、审批与补偿、批量执行
+    onto-auth/         组织、角色、成员与权限模式判定（独立 SQLite）
+    onto-api/          axum REST（本体/实例/关系/动作/回执/审批/认证）+ 可执行入口
 ```
 
 ## 第一片：`onto-core`
@@ -50,9 +51,9 @@ onto/
 
 ```bash
 cd onto
-cargo test --workspace                                   # core 18 + 文档 1、store 11、exec 20、api 13
+cargo test --workspace                                   # core 18 + 文档 1、store 11、exec 20、auth 19、api 19
 cargo clippy --workspace --all-targets
-cargo run -p onto-api                                    # 默认 127.0.0.1:8787，ONTO_DB=onto.db，ONTO_LEDGER=onto-exec.db
+cargo run -p onto-api                                    # 默认 127.0.0.1:8787，ONTO_DB=onto.db，ONTO_LEDGER=onto-exec.db，ONTO_AUTH_DB=onto-auth.db
 ```
 
 接口清单、错误码表与 26 步真实请求记录见 [`../docs/onto-api.md`](../docs/onto-api.md)，原始请求响应在 `../../evidence/onto-api-flow.json`。
@@ -71,11 +72,30 @@ cargo run -p onto-api                                    # 默认 127.0.0.1:8787
 
 ```bash
 cd onto
-cargo test --workspace        # core 18、store 11、exec 20、api 13、文档 1
-ONTO_DB=onto.db ONTO_LEDGER=onto-exec.db cargo run -p onto-api
+cargo test --workspace        # core 18、store 11、exec 20、auth 19、api 19、文档 1
+ONTO_DB=onto.db ONTO_LEDGER=onto-exec.db ONTO_AUTH_DB=onto-auth.db cargo run -p onto-api
 ```
 
 接口清单、错误码与 35 步（阶段一）+ 31 步（阶段二）实测见 [`../docs/onto-exec.md`](../docs/onto-exec.md)，证据在 `../../evidence/onto-exec-flow.json`、`onto-exec-restart.json` 与 `onto-exec-stage2-flow.json`、`onto-exec-stage2-restart.json`。
+
+## 第五片：`onto-auth`（一期）
+
+组织、角色、成员与权限判定，独立 SQLite（`ONTO_AUTH_DB`，默认 `onto-auth.db`），与对象存储、执行账本分库：
+
+- 组织：隔离角色与成员；`POST/GET/PATCH/DELETE /api/auth/organizations[/{oid}]`，删除级联清角色与成员
+- 角色：权限模式列表，格式 `domain:action[:resource]`（2~3 段，段可为 `*` 或小写字母/数字/`_`/`-`）；同组织内名称唯一，权限去重保序；删角色同步从成员绑定里移除
+- 成员：`PUT /api/auth/organizations/{oid}/members/{actor}` 覆盖绑定角色 id 列表（必须属于该组织）；`GET` 读单个/列表、`DELETE` 移除
+- 判定：`POST /api/auth/check` 按成员角色权限并集做模式匹配，返回 `allowed`、命中的 `organization_id` 与 `matched_roles`；模式段数不得多于目标，多出的尾部段仅当模式以 `*` 结尾才覆盖（`shift:*` 覆盖 `shift:read:assembly`，`*:read` 不覆盖三段权限）；指定组织未命中仍回该组织，未指定取第一个命中组织
+- 统一错误码：400 `INVALID_ORG_NAME` / `INVALID_ORG_ID` / `INVALID_ROLE_NAME` / `INVALID_PERMISSION` / `INVALID_ACTOR` / `ROLE_NOT_IN_ORG`，404 `ORG_NOT_FOUND` / `ROLE_NOT_FOUND` / `MEMBER_NOT_FOUND`，409 `ORG_EXISTS` / `ROLE_NAME_EXISTS`
+- 一期不做登录会话、令牌签发与执行接口强制鉴权（`actor` 仍由请求自报），也没有审计日志与角色继承
+
+```bash
+cd onto
+cargo test --workspace        # auth 19：核心 19 个单测；api +6 认证 HTTP 测试
+ONTO_AUTH_DB=onto-auth.db cargo run -p onto-api
+```
+
+接口清单、权限模型、错误码与 55 步实测（含重启核对）见 [`../docs/onto-auth.md`](../docs/onto-auth.md)，证据在 `../../evidence/onto-auth-flow.json` 与 `onto-auth-restart.json`。
 
 ## 与 rust-anything 的分工
 

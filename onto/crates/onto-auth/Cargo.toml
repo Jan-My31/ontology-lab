@@ -1,0 +1,12 @@
+[package]
+name = "onto-auth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "组织、角色与权限（RBAC）：独立 SQLite 存储、权限模式匹配与判定"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true

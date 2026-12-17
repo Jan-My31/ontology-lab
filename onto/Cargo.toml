@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/onto-core", "crates/onto-store", "crates/onto-exec", "crates/onto-api"]
+members = ["crates/onto-core", "crates/onto-store", "crates/onto-exec", "crates/onto-auth", "crates/onto-api"]
 
 [workspace.package]
 version = "0.1.0"
