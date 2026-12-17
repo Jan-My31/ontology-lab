@@ -51,5 +51,8 @@ export const StarterMemberPermissionSet = definePermissionSet({
     order_lab_person: { allowRead: true, allowCreate: true, allowEdit: true },
     order_lab_org: { allowRead: true, allowCreate: true, allowEdit: true },
     order_lab_appointment: { allowRead: true, allowCreate: true, allowEdit: true },
+    // 执行回执是只读账本：谁能读订单谁就能读它；写入只由动作脚本做，
+    // 人工改账本等于改审计结论。
+    order_lab_action_receipt: { allowRead: true, allowCreate: false, allowEdit: false },
   },
 });

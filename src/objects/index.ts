@@ -10,3 +10,4 @@ export { order } from './order.object';
 export { person } from './person.object';
 export { org } from './org.object';
 export { appointment } from './appointment.object';
+export { actionReceipt } from './action_receipt.object';

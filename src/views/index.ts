@@ -10,3 +10,4 @@ export { default as productionPlan } from './production_plan.view';
 export { default as orderLabAppointment } from './order_lab_appointment.view';
 export { default as orderLabPerson } from './order_lab_person.view';
 export { default as orderLabOrg } from './order_lab_org.view';
+export { default as actionReceipt } from './action_receipt.view';

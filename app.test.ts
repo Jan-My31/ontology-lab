@@ -104,6 +104,8 @@ describe('the starter: companies, contacts and help articles, with tasks and not
       productionPlan.name,
       product.name,
       productionLine.name,
+      // 执行账本：动作回执对象，挂在订单交付组末尾
+      'order_lab_action_receipt',
       // 时间建模这一轮加的三个对象：任职、人、机构，菜单顺序与 src/apps 一致
       'order_lab_appointment',
       'order_lab_person',

@@ -38,6 +38,8 @@ export const StarterApp = App.create({
         { id: 'nav_plans', type: 'object', objectName: 'order_lab_production_plan', icon: 'calendar-clock' },
         { id: 'nav_products', type: 'object', objectName: 'order_lab_product', icon: 'package' },
         { id: 'nav_lines', type: 'object', objectName: 'order_lab_production_line', icon: 'factory' },
+        // 执行账本放在业务对象之后：它不是主数据，是「动作执行到哪一步」的对照表。
+        { id: 'nav_receipts', type: 'object', objectName: 'order_lab_action_receipt', icon: 'scroll-text' },
       ],
     },
     {

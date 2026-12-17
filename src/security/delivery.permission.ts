@@ -86,6 +86,14 @@ export const DeliveryOwnerPermissionSet = definePermissionSet({
       allowEdit: false,
       allowDelete: false,
     },
+    // 动作账本：能改承诺日期的人可以让自己的动作留下回执、也能补偿它，
+    // 但没有删除权——回执是证据，不是便签。
+    order_lab_action_receipt: {
+      allowRead: true,
+      allowCreate: true,
+      allowEdit: true,
+      allowDelete: false,
+    },
   },
 });
 

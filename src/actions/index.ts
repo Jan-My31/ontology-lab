@@ -5,3 +5,5 @@
 export {};
 export { default as updateDeliveryDate } from './update_delivery_date.action';
 export { default as requestDeliveryExtension } from './request_delivery_extension.action';
+export { default as recordDeliveryChange } from './record_delivery_change.action';
+export { default as compensateDeliveryChange } from './compensate_delivery_change.action';
