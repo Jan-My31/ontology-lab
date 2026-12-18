@@ -42,6 +42,7 @@ fn seed_org(store: &mut AuthStore, id: &str) {
             id: Some(id.to_string()),
             name: format!("组织 {id}"),
             description: String::new(),
+            ..Default::default()
         })
         .expect("创建组织失败");
 }
@@ -53,6 +54,7 @@ fn seed_user(store: &mut AuthStore, email: &str, actor: &str, password: &str) ->
             name: String::new(),
             actor: actor.to_string(),
             password: password.to_string(),
+            ..Default::default()
         })
         .expect("创建用户失败")
 }
@@ -73,6 +75,7 @@ fn seed_role(
                 description: String::new(),
                 permissions: permissions.iter().map(|p| (*p).to_string()).collect(),
                 inherits: inherits.iter().map(|p| (*p).to_string()).collect(),
+                ..Default::default()
             },
         )
         .expect("创建角色失败")
@@ -167,17 +170,38 @@ fn role_inheritance_validates_targets_cycles_and_cleans_up_on_delete() {
         400,
         "ROLE_NOT_IN_ORG",
     );
-    assert_err(
-        store.create_role(
+    // 四期：允许跨组织继承（目标角色在任何组织存在即可）
+    let cross = store
+        .create_role(
             "org-a",
             NewRole {
                 name: "cross".into(),
                 inherits: vec![other.id.clone()],
                 ..Default::default()
             },
-        ),
-        400,
-        "ROLE_NOT_IN_ORG",
+        )
+        .unwrap();
+    assert_eq!(cross.inherits, vec![other.id.clone()]);
+    store
+        .set_member_roles("org-a", "carol", vec![cross.id.clone()])
+        .unwrap();
+    let cross_check = store.check("carol", "shift:read", Some("org-a")).unwrap();
+    assert!(cross_check.allowed, "跨组织继承应生效：{:?}", cross_check);
+    assert_eq!(cross_check.matched_roles, vec![other.id.clone()]);
+    // 删除被跨组织继承的角色时，全库清理引用
+    store.delete_role("org-b", &other.id).unwrap();
+    assert!(
+        store
+            .get_role("org-a", &cross.id)
+            .unwrap()
+            .inherits
+            .is_empty()
+    );
+    assert!(
+        !store
+            .check("carol", "shift:read", Some("org-a"))
+            .unwrap()
+            .allowed
     );
 
     // 继承列表去重保序
@@ -300,6 +324,7 @@ fn first_user_is_admin_and_last_admin_is_protected() {
             UpdateUser {
                 name: Some("  Bob Li  ".into()),
                 is_admin: Some(true),
+                ..Default::default()
             },
         )
         .unwrap();

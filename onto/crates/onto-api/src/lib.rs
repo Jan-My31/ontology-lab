@@ -33,10 +33,11 @@
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use onto_auth::{AuthError, AuthStore};
+use onto_auth::{AuthContext, AuthError, AuthStore, OidcConfig};
 use onto_core::{Diff, Issue, Ontology, Severity, diff};
 use onto_exec::ledger::{ApprovalRequest, Receipt};
 use onto_exec::{
@@ -59,13 +60,17 @@ pub type SharedExec = Arc<Mutex<Executor>>;
 /// 共享认证存储句柄（独立 SQLite，与存储、执行器互不嵌套加锁）。
 pub type SharedAuth = Arc<Mutex<AuthStore>>;
 
-/// 路由级选项：是否强制鉴权与登录会话有效期。
-#[derive(Debug, Clone, Copy)]
+/// 路由级选项：是否强制鉴权、登录会话有效期、SSO 配置与忘记密码回显开关。
+#[derive(Debug, Clone)]
 pub struct ApiOptions {
     /// 为真时：业务写接口与认证管理接口要求有效会话；actor/approver 由会话推导，不能冒名。
     pub require_auth: bool,
     /// 登录会话有效期（秒）。
     pub session_ttl_seconds: i64,
+    /// OIDC/SSO 配置（`POST /api/auth/sso/login` 校验 ID Token；密钥为空表示未启用）。
+    pub oidc: OidcConfig,
+    /// 忘记密码接口是否在响应中回显验证码（仅本地联调/实测开启，生产应关闭）。
+    pub expose_reset_code: bool,
 }
 
 impl Default for ApiOptions {
@@ -73,6 +78,8 @@ impl Default for ApiOptions {
         Self {
             require_auth: false,
             session_ttl_seconds: onto_auth::DEFAULT_SESSION_TTL_SECONDS,
+            oidc: OidcConfig::default(),
+            expose_reset_code: false,
         }
     }
 }
@@ -92,7 +99,7 @@ impl<B> Clone for ApiState<B> {
             store: self.store.clone(),
             exec: self.exec.clone(),
             auth: self.auth.clone(),
-            options: self.options,
+            options: self.options.clone(),
         }
     }
 }
@@ -196,6 +203,10 @@ where
                 .put(auth_routes::set_member_roles)
                 .delete(auth_routes::remove_member),
         )
+        .route(
+            "/api/auth/organizations/{oid}/members/{actor}/roles/{rid}",
+            post(auth_routes::add_member_role).delete(auth_routes::remove_member_role),
+        )
         .route("/api/auth/check", post(auth_routes::check))
         // 账号、登录会话与审计（独立 SQLite）
         .route(
@@ -204,30 +215,101 @@ where
         )
         .route(
             "/api/auth/users/{uid}",
-            get(auth_routes::get_user).patch(auth_routes::update_user),
+            get(auth_routes::get_user)
+                .patch(auth_routes::update_user)
+                .delete(auth_routes::delete_user),
+        )
+        .route(
+            "/api/auth/users/{uid}/disable",
+            post(auth_routes::disable_user),
+        )
+        .route(
+            "/api/auth/users/{uid}/enable",
+            post(auth_routes::enable_user),
+        )
+        .route(
+            "/api/auth/users/{uid}/sessions/revoke-all",
+            post(auth_routes::revoke_user_sessions),
         )
         .route(
             "/api/auth/users/{uid}/password",
             post(auth_routes::reset_password),
         )
         .route("/api/auth/login", post(auth_routes::login))
+        .route("/api/auth/refresh", post(auth_routes::refresh_session))
+        .route("/api/auth/captcha", post(auth_routes::captcha))
+        .route("/api/auth/sso/login", post(auth_routes::sso_login))
         .route("/api/auth/me", get(auth_routes::me))
         .route("/api/auth/me/password", post(auth_routes::change_password))
+        .route(
+            "/api/auth/password/forgot",
+            post(auth_routes::forgot_password),
+        )
+        .route(
+            "/api/auth/password/reset",
+            post(auth_routes::reset_password_with_code),
+        )
         .route("/api/auth/logout", post(auth_routes::logout))
+        .route("/api/auth/logout/others", post(auth_routes::logout_others))
         .route("/api/auth/sessions", get(auth_routes::list_sessions))
         .route(
             "/api/auth/sessions/{sid}",
             delete(auth_routes::revoke_session),
         )
         .route("/api/auth/audit", get(auth_routes::list_audit))
+        .route("/api/auth/audit/verify", get(auth_routes::verify_audit))
+        .route("/api/auth/audit/archive", post(auth_routes::archive_audit))
+        .route("/api/auth/audit/export", get(auth_routes::export_audit))
         .fallback(route_not_found)
+        .layer(axum::middleware::from_fn(csrf_guard))
         .with_state(state)
+}
+
+/// CSRF 防护（在 `SameSite=Lax` 之外）：浏览器用 `onto_session` Cookie 鉴权的状态变更请求
+/// 必须携带自定义头 `X-Requested-With: onto-api`（跨站表单无法设置自定义头）；
+/// 使用 `Authorization: Bearer` 的请求与登录/登出/刷新/忘记密码等无环境凭据依赖的接口豁免。
+async fn csrf_guard(request: axum::extract::Request, next: Next) -> Response {
+    use axum::http::Method;
+    let method = request.method().clone();
+    let path = request.uri().path();
+    let safe = matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
+    let exempt = matches!(
+        path,
+        "/api/auth/login"
+            | "/api/auth/logout"
+            | "/api/auth/refresh"
+            | "/api/auth/password/forgot"
+            | "/api/auth/password/reset"
+            | "/api/auth/captcha"
+            | "/api/auth/sso/login"
+    );
+    if !safe
+        && !exempt
+        && !auth_guard::has_bearer_token(request.headers())
+        && auth_guard::has_session_cookie(request.headers())
+    {
+        let ok = request
+            .headers()
+            .get("x-requested-with")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.trim().eq_ignore_ascii_case("onto-api"))
+            .unwrap_or(false);
+        if !ok {
+            return ApiError::new(
+                StatusCode::FORBIDDEN,
+                "CSRF_REQUIRED",
+                "使用 Cookie 会话的状态变更请求必须携带 X-Requested-With: onto-api",
+            )
+            .into_response();
+        }
+    }
+    next.run(request).await
 }
 
 mod auth_guard;
 mod auth_routes;
 
-use auth_guard::{require_actor, require_session_if_enforced};
+use auth_guard::{audit_actor, require_actor, require_session_if_enforced};
 
 // ---------- 请求体 ----------
 
@@ -271,6 +353,15 @@ pub struct ExecuteBody {
     /// 智能体发起时置真，触发 AI 治理（暴露范围与人工确认）。
     #[serde(default)]
     pub as_agent: bool,
+    /// 权限判定上下文（动作声明了 `permission` 时才使用）：限定组织、部门、资源与字段。
+    #[serde(default)]
+    pub organization_id: Option<String>,
+    #[serde(default)]
+    pub department: Option<String>,
+    #[serde(default)]
+    pub resource: Option<String>,
+    #[serde(default)]
+    pub fields: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -287,6 +378,14 @@ pub struct BatchExecuteBody {
     /// 智能体发起时置真，触发 AI 治理（与单条执行一致）。
     #[serde(default)]
     pub as_agent: bool,
+    #[serde(default)]
+    pub organization_id: Option<String>,
+    #[serde(default)]
+    pub department: Option<String>,
+    #[serde(default)]
+    pub resource: Option<String>,
+    #[serde(default)]
+    pub fields: Vec<String>,
     #[serde(default)]
     pub items: Vec<BatchExecuteItem>,
 }
@@ -430,6 +529,81 @@ pub(crate) fn lock<'a, B>(state: &'a Shared<B>) -> Result<MutexGuard<'a, B>, Api
     })
 }
 
+/// 尽力写一条读操作审计（`data.read`）：actor 取会话或 `anonymous`，失败不影响响应。
+fn record_read<B: Backend + Send>(
+    state: &ApiState<B>,
+    headers: &HeaderMap,
+    resource: &str,
+    detail: &str,
+) {
+    if let Ok(auth) = state.auth.lock() {
+        let actor = audit_actor(&auth, headers);
+        let _ = auth.record_audit(&actor, "data.read", resource, "ok", detail);
+    }
+}
+
+/// 动作声明了 `permission` 时按操作者判定；无权返回 403 `PERMISSION_DENIED`，
+/// 判定过程写 `auth.check` 审计。auth 锁在本函数内释放，调用方随后才锁执行器/存储。
+fn check_action_permission<B: Backend + Send>(
+    state: &ApiState<B>,
+    headers: &HeaderMap,
+    actor: &str,
+    permission: &str,
+    organization_id: Option<&str>,
+    context: &AuthContext,
+) -> Result<(), ApiError> {
+    let auth = lock(&state.auth)?;
+    let result = auth
+        .check_with_context(actor, permission, organization_id, context)
+        .map_err(ApiError::from_auth)?;
+    let auditor = audit_actor(&auth, headers);
+    let _ = auth.record_check_audit(&auditor, &result, organization_id);
+    if !result.allowed {
+        let denied = if result.denied_by.is_empty() {
+            String::new()
+        } else {
+            format!("（被角色 {} 显式拒绝）", result.denied_by.join(","))
+        };
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "PERMISSION_DENIED",
+            format!("操作者 {actor} 缺少动作所需权限 {permission}{denied}"),
+        ));
+    }
+    Ok(())
+}
+
+/// 按审批当前级的 `approver_roles` 动态解析审批人（角色 id 或角色名，沿继承闭包跨组织）。
+/// 只短暂锁 auth；调用前不得持有执行器/存储锁。
+fn dynamic_approvers<B: Backend + Send>(
+    state: &ApiState<B>,
+    approval: &ApprovalRequest,
+) -> Result<Vec<String>, ApiError> {
+    let stage = approval
+        .stages
+        .get(approval.current_stage)
+        .or_else(|| approval.stages.first());
+    let Some(stage) = stage else {
+        return Ok(Vec::new());
+    };
+    if stage.approver_roles.is_empty() {
+        return Ok(Vec::new());
+    }
+    let auth = lock(&state.auth)?;
+    let mut out: Vec<String> = Vec::new();
+    for role_ref in &stage.approver_roles {
+        let actors = auth
+            .actors_with_role(role_ref)
+            .map_err(ApiError::from_auth)?;
+        for actor in actors {
+            if !out.contains(&actor) {
+                out.push(actor);
+            }
+        }
+    }
+    Ok(out)
+}
+
 // ---------- 健康检查 ----------
 
 async fn health() -> Json<Value> {
@@ -440,7 +614,9 @@ async fn health() -> Json<Value> {
 
 async fn list_ontologies<B: Backend + Send>(
     State(state): State<ApiState<B>>,
+    headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
+    record_read(&state, &headers, "ontology:*", "op=list_ontologies");
     let store = lock(&state.store)?;
     let rows = store.list_ontologies().map_err(ApiError::from_store)?;
     Ok(Json(json!({"total": rows.len(), "ontologies": rows})))
@@ -449,7 +625,14 @@ async fn list_ontologies<B: Backend + Send>(
 async fn get_ontology<B: Backend + Send>(
     State(state): State<ApiState<B>>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Json<Ontology>, ApiError> {
+    record_read(
+        &state,
+        &headers,
+        &format!("ontology:{id}"),
+        "op=get_ontology",
+    );
     let store = lock(&state.store)?;
     store
         .get_ontology(&id)
@@ -493,9 +676,16 @@ async fn save_ontology<B: Backend + Send>(
 async fn diff_ontology<B: Backend + Send>(
     State(state): State<ApiState<B>>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     body: Result<Json<Ontology>, JsonRejection>,
 ) -> Result<Json<Diff>, ApiError> {
     let candidate = body_json(body)?;
+    record_read(
+        &state,
+        &headers,
+        &format!("ontology:{id}"),
+        "op=diff_ontology",
+    );
     let store = lock(&state.store)?;
     let current = store.get_ontology(&id).map_err(ApiError::from_store)?;
     Ok(Json(diff(&current, &candidate)))
@@ -506,9 +696,16 @@ async fn diff_ontology<B: Backend + Send>(
 async fn list_records<B: Backend + Send>(
     State(state): State<ApiState<B>>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     query: Result<Query<ListQuery>, QueryRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let q = query_params(query)?;
+    record_read(
+        &state,
+        &headers,
+        &format!("ontology:{id}"),
+        "op=list_records",
+    );
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
     let offset = q.offset.unwrap_or(0);
     let store = lock(&state.store)?;
@@ -543,7 +740,14 @@ async fn insert_record<B: Backend + Send>(
 async fn get_record<B: Backend + Send>(
     State(state): State<ApiState<B>>,
     Path((id, rid)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> Result<Json<Record>, ApiError> {
+    record_read(
+        &state,
+        &headers,
+        &format!("ontology:{id}/record:{rid}"),
+        "op=get_record",
+    );
     let store = lock(&state.store)?;
     store
         .get_record(&id, &rid)
@@ -596,7 +800,14 @@ async fn delete_record<B: Backend + Send>(
 async fn get_provenance<B: Backend + Send>(
     State(state): State<ApiState<B>>,
     Path((id, rid)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
+    record_read(
+        &state,
+        &headers,
+        &format!("ontology:{id}/record:{rid}"),
+        "op=get_provenance",
+    );
     let store = lock(&state.store)?;
     // 先确认记录存在，避免给已删除记录返回空数组
     store.get_record(&id, &rid).map_err(ApiError::from_store)?;
@@ -632,9 +843,16 @@ async fn add_relation<B: Backend + Send>(
 async fn get_neighbors<B: Backend + Send>(
     State(state): State<ApiState<B>>,
     Path((id, rid)): Path<(String, String)>,
+    headers: HeaderMap,
     query: Result<Query<NeighborQuery>, QueryRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let q = query_params(query)?;
+    record_read(
+        &state,
+        &headers,
+        &format!("ontology:{id}/record:{rid}"),
+        "op=get_neighbors",
+    );
     let direction = match q.direction.as_deref().unwrap_or("both") {
         "out" => Direction::Out,
         "in" => Direction::In,
@@ -677,6 +895,32 @@ async fn execute_action<B: Backend + Send>(
         let store = lock(&state.store)?;
         store.get_ontology(&id).map_err(ApiError::from_store)?
     };
+    if let Some(action) = onto.action(&aid)
+        && let Some(permission) = action.permission.as_deref()
+    {
+        let fields: Vec<String> = if body.fields.is_empty() {
+            body.params.keys().cloned().collect()
+        } else {
+            body.fields.clone()
+        };
+        let ctx = AuthContext {
+            object_type: Some(action.object_type.clone()),
+            department: body.department.clone(),
+            resource: body
+                .resource
+                .clone()
+                .or_else(|| Some(body.record_id.clone())),
+            fields,
+        };
+        check_action_permission(
+            &state,
+            &headers,
+            &actor,
+            permission,
+            body.organization_id.as_deref(),
+            &ctx,
+        )?;
+    }
     // 先执行器后存储，顺序与补偿/审批一致
     let exec = lock(&state.exec)?;
     let store = lock(&state.store)?;
@@ -718,6 +962,50 @@ async fn execute_batch<B: Backend + Send>(
         let store = lock(&state.store)?;
         store.get_ontology(&id).map_err(ApiError::from_store)?
     };
+    if let Some(action) = onto.action(&aid)
+        && let Some(permission) = action.permission.as_deref()
+    {
+        if body.items.is_empty() {
+            let ctx = AuthContext {
+                object_type: Some(action.object_type.clone()),
+                department: body.department.clone(),
+                resource: body.resource.clone(),
+                fields: body.fields.clone(),
+            };
+            check_action_permission(
+                &state,
+                &headers,
+                &actor,
+                permission,
+                body.organization_id.as_deref(),
+                &ctx,
+            )?;
+        }
+        for item in &body.items {
+            let fields: Vec<String> = if body.fields.is_empty() {
+                item.params.keys().cloned().collect()
+            } else {
+                body.fields.clone()
+            };
+            let ctx = AuthContext {
+                object_type: Some(action.object_type.clone()),
+                department: body.department.clone(),
+                resource: body
+                    .resource
+                    .clone()
+                    .or_else(|| Some(item.record_id.clone())),
+                fields,
+            };
+            check_action_permission(
+                &state,
+                &headers,
+                &actor,
+                permission,
+                body.organization_id.as_deref(),
+                &ctx,
+            )?;
+        }
+    }
     let items: Vec<BatchItem> = body
         .items
         .iter()
@@ -748,7 +1036,14 @@ async fn execute_batch<B: Backend + Send>(
 async fn list_receipts<B: Backend + Send>(
     State(state): State<ApiState<B>>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
+    record_read(
+        &state,
+        &headers,
+        &format!("ontology:{id}"),
+        "op=list_receipts",
+    );
     let exec = lock(&state.exec)?;
     {
         let store = lock(&state.store)?;
@@ -778,7 +1073,14 @@ async fn compensate_action<B: Backend + Send>(
 async fn list_approvals<B: Backend + Send>(
     State(state): State<ApiState<B>>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
+    record_read(
+        &state,
+        &headers,
+        &format!("ontology:{id}"),
+        "op=list_approvals",
+    );
     let exec = lock(&state.exec)?;
     {
         let store = lock(&state.store)?;
@@ -798,11 +1100,21 @@ async fn approve_action<B: Backend + Send>(
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let body = body_json(body)?;
     let approver = require_actor(&state, &headers, &body.approver)?;
+    // 先取审批快照（锁执行器→释放），再按当前级 approver_roles 解析动态审批人（锁 auth→释放），
+    // 最后按「执行器→存储」顺序加锁批准，避免持执行器锁时再锁 auth。
+    let approval = {
+        let exec = lock(&state.exec)?;
+        exec.get_approval(&id, &aid).map_err(ApiError::from_exec)?
+    };
+    let extra = match approval {
+        Some(request) => dynamic_approvers(&state, &request)?,
+        None => Vec::new(),
+    };
     let exec = lock(&state.exec)?;
     let store = lock(&state.store)?;
     store.get_ontology(&id).map_err(ApiError::from_store)?;
     let result = exec
-        .approve(&*store, &id, &aid, &approver, body.note.as_deref())
+        .approve_with_extra(&*store, &id, &aid, &approver, body.note.as_deref(), &extra)
         .map_err(ApiError::from_exec)?;
     // 中间级通过：202，只返回审批单与 pending=true（无 receipt，记录仍锁定）；
     // 最终通过：200，带 receipt 与 pending=false。
@@ -828,13 +1140,21 @@ async fn reject_action<B: Backend + Send>(
 ) -> Result<Json<Value>, ApiError> {
     let body = body_json(body)?;
     let approver = require_actor(&state, &headers, &body.approver)?;
+    let approval = {
+        let exec = lock(&state.exec)?;
+        exec.get_approval(&id, &aid).map_err(ApiError::from_exec)?
+    };
+    let extra = match approval {
+        Some(request) => dynamic_approvers(&state, &request)?,
+        None => Vec::new(),
+    };
     let exec = lock(&state.exec)?;
     {
         let store = lock(&state.store)?;
         store.get_ontology(&id).map_err(ApiError::from_store)?;
     }
     let approval = exec
-        .reject(&id, &aid, &approver, body.note.as_deref())
+        .reject_with_extra(&id, &aid, &approver, body.note.as_deref(), &extra)
         .map_err(ApiError::from_exec)?;
     Ok(Json(json!({"approval": approval})))
 }

@@ -41,6 +41,52 @@ pub(crate) fn token_from_headers(headers: &HeaderMap) -> Option<String> {
     None
 }
 
+/// 请求头里是否有 `Authorization: Bearer <token>`（有则说明是按请求头显式鉴权，不受 CSRF 影响）。
+pub(crate) fn has_bearer_token(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .map(|text| {
+            let text = text.trim();
+            text.len() >= 7
+                && text[..7].eq_ignore_ascii_case("bearer ")
+                && !text[7..].trim().is_empty()
+        })
+        .unwrap_or(false)
+}
+
+/// 请求头里是否带 `onto_session` Cookie（浏览器环境下的环境凭据，状态变更需防 CSRF）。
+pub(crate) fn has_session_cookie(headers: &HeaderMap) -> bool {
+    for value in headers.get_all(header::COOKIE) {
+        let Ok(text) = value.to_str() else {
+            continue;
+        };
+        for part in text.split(';') {
+            let Some((name, val)) = part.split_once('=') else {
+                continue;
+            };
+            if name.trim() == "onto_session" && !val.trim().is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 强制改密拦截：管理员重置口令或口令过期后，`must_change_password=true` 的用户
+/// 只能访问 `/api/auth/me`、`/api/auth/me/password`、`/api/auth/logout` 等自助接口，
+/// 其它业务与管理接口返回 403 `PASSWORD_CHANGE_REQUIRED`。
+pub(crate) fn ensure_password_current(user: &User) -> Result<(), ApiError> {
+    if user.must_change_password {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "PASSWORD_CHANGE_REQUIRED",
+            "当前账号要求先修改口令，请调用 POST /api/auth/me/password 后再继续操作",
+        ));
+    }
+    Ok(())
+}
+
 /// 解析请求头里的会话：缺令牌 → 401 `AUTH_REQUIRED`；令牌无效/撤销/过期保留认证层错误码。
 pub(crate) fn resolve_from_headers(
     auth: &AuthStore,
@@ -63,6 +109,7 @@ pub(crate) fn require_admin_from_headers(
     headers: &HeaderMap,
 ) -> Result<(Session, User), ApiError> {
     let (session, user) = resolve_from_headers(auth, headers)?;
+    ensure_password_current(&user)?;
     if !user.is_admin {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -73,7 +120,7 @@ pub(crate) fn require_admin_from_headers(
     Ok((session, user))
 }
 
-/// 未开启强制鉴权时直接放行；开启时要求有效会话。锁在本函数内释放。
+/// 未开启强制鉴权时直接放行；开启时要求有效会话且口令处于可用状态（非强制改密）。
 pub(crate) fn require_session_if_enforced<B: Backend + Send>(
     state: &ApiState<B>,
     headers: &HeaderMap,
@@ -82,7 +129,9 @@ pub(crate) fn require_session_if_enforced<B: Backend + Send>(
         return Ok(None);
     }
     let auth = lock(&state.auth)?;
-    resolve_from_headers(&auth, headers).map(Some)
+    let (session, user) = resolve_from_headers(&auth, headers)?;
+    ensure_password_current(&user)?;
+    Ok(Some((session, user)))
 }
 
 /// 推导请求体身份字段（actor / approver）的最终取值。
@@ -99,7 +148,8 @@ pub(crate) fn require_actor<B: Backend + Send>(
         return Ok(claimed.trim().to_string());
     }
     let auth = lock(&state.auth)?;
-    let (session, _user) = resolve_from_headers(&auth, headers)?;
+    let (session, user) = resolve_from_headers(&auth, headers)?;
+    ensure_password_current(&user)?;
     let claimed = claimed.trim();
     if !claimed.is_empty() && claimed != session.actor {
         return Err(ApiError::new(

@@ -35,6 +35,7 @@ fn raw_user(email: &str, name: &str, actor: &str, password: &str) -> NewUser {
         name: name.to_string(),
         actor: actor.to_string(),
         password: password.to_string(),
+        ..Default::default()
     }
 }
 
@@ -152,9 +153,9 @@ fn create_user_normalizes_email_and_defaults_name() {
 
     // 密码长度边界：8 与 128 均允许
     let min_pw = store
-        .create_user(raw_user("min@example.com", "最小密码", "minpw", "12345678"))
+        .create_user(raw_user("min@example.com", "最小密码", "minpw", "a2345678"))
         .expect("8 字符密码应允许");
-    let max_pw_text = "p".repeat(128);
+    let max_pw_text = format!("{}1", "p".repeat(127));
     let max_pw = store
         .create_user(raw_user(
             "maxpw@example.com",
@@ -844,26 +845,31 @@ fn public_types_serde_contract() {
         name: "Alice".into(),
         actor: "alice".into(),
         is_admin: false,
+        disabled: false,
+        must_change_password: false,
+        password_changed_at: "2026-01-01T00:00:00Z".into(),
+        password_expires_at: None,
         created_at: "2026-01-01T00:00:00Z".into(),
         updated_at: "2026-01-01T00:00:00Z".into(),
     };
     let login = LoginResult {
         token: "t".repeat(64),
+        refresh_token: None,
         session: active.clone(),
         user: user.clone(),
     };
     let text = serde_json::to_string(&login).expect("LoginResult 序列化失败");
     assert!(
-        !text.contains("password"),
-        "登录响应不应包含密码字段：{text}"
+        !text.contains("password_hash") && !text.contains("\"password\""),
+        "登录响应不应包含密码材料：{text}"
     );
     let back: LoginResult = serde_json::from_str(&text).expect("LoginResult 反序列化失败");
     assert_eq!(back, login);
 
     let user_text = serde_json::to_string(&user).expect("User 序列化失败");
     assert!(
-        !user_text.contains("password"),
-        "用户响应不应包含密码字段：{user_text}"
+        !user_text.contains("password_hash") && !user_text.contains("\"password\""),
+        "用户响应不应包含密码材料：{user_text}"
     );
     let user_back: User = serde_json::from_str(&user_text).expect("User 反序列化失败");
     assert_eq!(user_back, user);

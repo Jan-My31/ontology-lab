@@ -35,6 +35,7 @@ fn seed_org(store: &mut AuthStore, id: &str) -> Organization {
             id: Some(id.to_string()),
             name: format!("组织 {id}"),
             description: String::new(),
+            ..Default::default()
         })
         .expect("创建组织失败")
 }
@@ -49,6 +50,7 @@ fn seed_role(store: &mut AuthStore, org_id: &str, name: &str, permissions: &[&st
                 description: format!("{name} 描述"),
                 permissions: permissions.iter().map(|p| (*p).to_string()).collect(),
                 inherits: Vec::new(),
+                ..Default::default()
             },
         )
         .expect("创建角色失败")
@@ -228,6 +230,7 @@ fn org_create_generates_or_accepts_ids() {
             id: None,
             name: "  研发中心  ".into(),
             description: "核心研发".into(),
+            ..Default::default()
         })
         .unwrap();
     assert!(auto.id.starts_with("org_"), "自动 id：{}", auto.id);
@@ -245,6 +248,7 @@ fn org_create_generates_or_accepts_ids() {
             id: None,
             name: "研发中心".into(),
             description: String::new(),
+            ..Default::default()
         })
         .unwrap();
     assert_ne!(auto2.id, auto.id);
@@ -256,6 +260,7 @@ fn org_create_generates_or_accepts_ids() {
             id: Some("team-01".into()),
             name: "交付".into(),
             description: "一线".into(),
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(custom.id, "team-01");
@@ -272,6 +277,7 @@ fn org_create_rejects_bad_input_and_duplicate_id() {
             id: None,
             name: "   ".into(),
             description: String::new(),
+            ..Default::default()
         }),
         400,
         "INVALID_ORG_NAME",
@@ -284,6 +290,7 @@ fn org_create_rejects_bad_input_and_duplicate_id() {
             id: Some("too-long-name".into()),
             name: too_long,
             description: String::new(),
+            ..Default::default()
         }),
         400,
         "INVALID_ORG_NAME",
@@ -297,6 +304,7 @@ fn org_create_rejects_bad_input_and_duplicate_id() {
             id: Some(max_id.clone()),
             name: max_name,
             description: String::new(),
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(boundary.id, max_id);
@@ -308,6 +316,7 @@ fn org_create_rejects_bad_input_and_duplicate_id() {
             id: Some("dup".into()),
             name: "另一个".into(),
             description: String::new(),
+            ..Default::default()
         }),
         409,
         "ORG_EXISTS",
@@ -321,6 +330,7 @@ fn org_create_rejects_bad_input_and_duplicate_id() {
                 id: Some(bad_id.to_string()),
                 name: "合法名".into(),
                 description: String::new(),
+                ..Default::default()
             }),
             400,
             "INVALID_ORG_ID",
@@ -348,6 +358,7 @@ fn org_get_update_and_partial_patch() {
             id: Some("ops".into()),
             name: "运营".into(),
             description: "初版".into(),
+            ..Default::default()
         })
         .unwrap();
 
@@ -357,6 +368,7 @@ fn org_get_update_and_partial_patch() {
             UpdateOrganization {
                 name: Some("  运营中心  ".into()),
                 description: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -373,6 +385,7 @@ fn org_get_update_and_partial_patch() {
             UpdateOrganization {
                 name: None,
                 description: Some("新描述".into()),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -395,6 +408,7 @@ fn org_get_update_and_partial_patch() {
             UpdateOrganization {
                 name: Some("  ".into()),
                 description: None,
+                ..Default::default()
             },
         ),
         400,
@@ -408,6 +422,7 @@ fn org_get_update_and_partial_patch() {
             UpdateOrganization {
                 name: Some(too_long),
                 description: None,
+                ..Default::default()
             },
         ),
         400,
@@ -422,6 +437,7 @@ fn org_get_update_and_partial_patch() {
             UpdateOrganization {
                 name: Some("x".into()),
                 description: None,
+                ..Default::default()
             },
         ),
         404,
@@ -494,6 +510,7 @@ fn role_create_validates_and_dedupes_permissions() {
                     "shift:read".into(),
                 ],
                 inherits: Vec::new(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1283,6 +1300,7 @@ fn persistence_file_and_memory_databases() {
                 id: Some("persist-org".into()),
                 name: "持久化组织".into(),
                 description: "跨连接".into(),
+                ..Default::default()
             })
             .unwrap();
         let role = seed_role(

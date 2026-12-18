@@ -546,6 +546,7 @@ impl Executor {
                     vec![ApprovalStage {
                         name: String::new(),
                         approvers: policy.approvers.clone(),
+                        approver_roles: policy.approver_roles.clone(),
                         timeout_seconds: None,
                         escalate_to: Vec::new(),
                     }]
@@ -862,6 +863,7 @@ impl Executor {
             .unwrap_or_else(|| ApprovalStage {
                 name: String::new(),
                 approvers: approval.approvers.clone(),
+                approver_roles: Vec::new(),
                 timeout_seconds: None,
                 escalate_to: Vec::new(),
             })
@@ -911,6 +913,19 @@ impl Executor {
         Ok(true)
     }
 
+    /// 取单个审批请求快照（供 API 层解析动态审批角色）。
+    pub fn get_approval(
+        &self,
+        ontology_id: &str,
+        approval_id: &str,
+    ) -> Result<Option<ApprovalRequest>, ExecError> {
+        let approval = self
+            .ledger
+            .get_approval(approval_id)
+            .map_err(ExecError::from_ledger)?;
+        Ok(approval.filter(|a| a.ontology_id == ontology_id))
+    }
+
     /// 批准待审批请求：多级会签逐级推进，最后一级通过后代写记录并生成执行回执。
     pub fn approve<B: Backend + ?Sized>(
         &self,
@@ -919,6 +934,19 @@ impl Executor {
         approval_id: &str,
         approver: &str,
         note: Option<&str>,
+    ) -> Result<ApprovalResult, ExecError> {
+        self.approve_with_extra(store, ontology_id, approval_id, approver, note, &[])
+    }
+
+    /// 批准，并追加由 API 层按角色动态解析出的审批人（`extra_approvers`）。
+    pub fn approve_with_extra<B: Backend + ?Sized>(
+        &self,
+        store: &B,
+        ontology_id: &str,
+        approval_id: &str,
+        approver: &str,
+        note: Option<&str>,
+        extra_approvers: &[String],
     ) -> Result<ApprovalResult, ExecError> {
         let Some(mut approval) = self
             .ledger
@@ -953,7 +981,8 @@ impl Executor {
         let stage_index = approval.current_stage;
         let stage = Self::stage_of(&approval);
         let allowed = Self::effective_approvers(&stage, approval.escalated);
-        if !allowed.contains(&approver) {
+        let allowed_extra = extra_approvers.iter().any(|a| a == approver);
+        if !allowed.contains(&approver) && !allowed_extra {
             return Err(ExecError::new(
                 403,
                 "NOT_AN_APPROVER",
@@ -1048,6 +1077,18 @@ impl Executor {
         approver: &str,
         note: Option<&str>,
     ) -> Result<ApprovalRequest, ExecError> {
+        self.reject_with_extra(ontology_id, approval_id, approver, note, &[])
+    }
+
+    /// 驳回，并追加按角色动态解析出的审批人。
+    pub fn reject_with_extra(
+        &self,
+        ontology_id: &str,
+        approval_id: &str,
+        approver: &str,
+        note: Option<&str>,
+        extra_approvers: &[String],
+    ) -> Result<ApprovalRequest, ExecError> {
         let Some(mut approval) = self
             .ledger
             .get_approval(approval_id)
@@ -1081,7 +1122,8 @@ impl Executor {
         let stage_index = approval.current_stage;
         let stage = Self::stage_of(&approval);
         let allowed = Self::effective_approvers(&stage, approval.escalated);
-        if !allowed.contains(&approver) {
+        let allowed_extra = extra_approvers.iter().any(|a| a == approver);
+        if !allowed.contains(&approver) && !allowed_extra {
             return Err(ExecError::new(
                 403,
                 "NOT_AN_APPROVER",

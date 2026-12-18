@@ -925,6 +925,7 @@ fn validate_expressions_checks_function_library() {
     onto.actions[1].approval = Some(onto_core::ApprovalPolicy {
         when: "isBigShift(record.promised_date)".to_string(),
         approvers: vec!["delivery_head".into()],
+        approver_roles: vec![],
         stages: vec![],
     });
     let issues = Executor::validate_expressions(&onto);

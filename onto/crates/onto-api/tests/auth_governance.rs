@@ -24,6 +24,7 @@ fn app(require_auth: bool) -> Router {
         ApiOptions {
             require_auth,
             session_ttl_seconds: 3600,
+            ..ApiOptions::default()
         },
     )
 }

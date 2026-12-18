@@ -27,6 +27,7 @@ fn app(require_auth: bool) -> Router {
         ApiOptions {
             require_auth,
             session_ttl_seconds: 3600,
+            ..ApiOptions::default()
         },
     )
 }
@@ -251,7 +252,8 @@ async fn user_login_flow_cookie_and_audit() {
     assert_eq!(created["actor"], "admin");
     assert!(created["id"].as_str().unwrap().starts_with("usr_"));
     assert!(created.get("password_hash").is_none());
-    assert!(!created.to_string().contains("password"));
+    assert!(created.get("password").is_none());
+    assert!(!created.to_string().contains("password_hash"));
 
     // 重复邮箱 / 重复 actor 409
     let resp = create_user(&app, "admin@example.com", "other", "password123", None).await;
@@ -331,7 +333,8 @@ async fn user_login_flow_cookie_and_audit() {
     assert_eq!(status, StatusCode::OK, "body: {users}");
     assert_eq!(users["count"], 1);
     assert_eq!(users["users"][0]["actor"], "admin");
-    assert!(!users.to_string().contains("password"));
+    assert!(users["users"][0].get("password").is_none());
+    assert!(!users.to_string().contains("password_hash"));
 
     // 登出 204 + 清 Cookie；幂等；之后 /me 401 SESSION_REVOKED
     let (status, logout_body, clear_cookie) =

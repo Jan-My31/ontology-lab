@@ -380,6 +380,7 @@ fn approval_row(row: &Row<'_>) -> rusqlite::Result<ApprovalRequest> {
         stages.push(ApprovalStage {
             name: String::new(),
             approvers: approvers.clone(),
+            approver_roles: Vec::new(),
             timeout_seconds: None,
             escalate_to: Vec::new(),
         });

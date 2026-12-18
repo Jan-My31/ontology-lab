@@ -315,6 +315,7 @@ mod tests {
             a.approval = Some(crate::ApprovalPolicy {
                 when: "true".into(),
                 approvers: vec![],
+                approver_roles: vec![],
                 stages: vec![],
             });
         }
@@ -343,16 +344,19 @@ mod tests {
         onto.actions[0].approval = Some(crate::ApprovalPolicy {
             when: "true".into(),
             approvers: vec![],
+            approver_roles: vec![],
             stages: vec![
                 crate::ApprovalStage {
                     name: "leader".into(),
                     approvers: vec!["lead".into()],
+                    approver_roles: vec![],
                     timeout_seconds: Some(30),
                     escalate_to: vec!["head".into()],
                 },
                 crate::ApprovalStage {
                     name: "head".into(),
                     approvers: vec!["head".into()],
+                    approver_roles: vec![],
                     timeout_seconds: None,
                     escalate_to: vec![],
                 },
@@ -364,22 +368,26 @@ mod tests {
         bad.actions[0].approval = Some(crate::ApprovalPolicy {
             when: "true".into(),
             approvers: vec![],
+            approver_roles: vec![],
             stages: vec![
                 crate::ApprovalStage {
                     name: "empty".into(),
                     approvers: vec![],
+                    approver_roles: vec![],
                     timeout_seconds: None,
                     escalate_to: vec![],
                 },
                 crate::ApprovalStage {
                     name: "zero_timeout".into(),
                     approvers: vec!["head".into()],
+                    approver_roles: vec![],
                     timeout_seconds: Some(0),
                     escalate_to: vec!["boss".into()],
                 },
                 crate::ApprovalStage {
                     name: "no_escalation".into(),
                     approvers: vec!["head".into()],
+                    approver_roles: vec![],
                     timeout_seconds: Some(60),
                     escalate_to: vec![],
                 },

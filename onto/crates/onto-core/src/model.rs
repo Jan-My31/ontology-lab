@@ -191,6 +191,10 @@ pub struct ActionDef {
     /// AI 治理：是否暴露给智能体、是否必须由人确认。
     #[serde(default)]
     pub ai: AiGovernance,
+    /// 执行该动作所需的权限点（`domain:action[:resource]`，如 `order:change`）；
+    /// 为空表示不额外校验权限（仍受登录身份与审批约束）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission: Option<String>,
     /// 审批策略：`when` 为真时走审批而不是直接写。
     #[serde(default)]
     pub approval: Option<ApprovalPolicy>,
@@ -244,6 +248,9 @@ pub struct ApprovalStage {
     /// 本级有权表决的主体。
     #[serde(default)]
     pub approvers: Vec<String>,
+    /// 按角色动态解析的审批主体：角色 id 或角色名（成员持有该角色即有权表决）。
+    #[serde(default)]
+    pub approver_roles: Vec<String>,
     /// 进入本级多少秒后视为超时并追加 escalate_to；None 不升级。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<u64>,
@@ -260,7 +267,10 @@ pub struct ApprovalPolicy {
     /// 有权批准/驳回的主体（如岗位 id）。
     #[serde(default)]
     pub approvers: Vec<String>,
-    /// 多级会签（按顺序逐级批准）；非空时覆盖 `approvers`。
+    /// 按角色动态解析的审批主体（角色 id 或角色名）。
+    #[serde(default)]
+    pub approver_roles: Vec<String>,
+    /// 多级会签（按顺序逐级批准）；非空时覆盖 `approvers`/`approver_roles`。
     #[serde(default)]
     pub stages: Vec<ApprovalStage>,
 }

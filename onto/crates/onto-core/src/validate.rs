@@ -339,7 +339,7 @@ pub fn validate(onto: &Ontology) -> Vec<Issue> {
                 ));
             }
             if ap.stages.is_empty() {
-                if ap.approvers.is_empty() {
+                if ap.approvers.is_empty() && ap.approver_roles.is_empty() {
                     issues.push(Issue::error(
                         "approval_without_approvers",
                         format!("{path}.approval.approvers"),
@@ -349,7 +349,7 @@ pub fn validate(onto: &Ontology) -> Vec<Issue> {
             } else {
                 for (i, stage) in ap.stages.iter().enumerate() {
                     let spath = format!("{path}.approval.stages[{i}]");
-                    if stage.approvers.is_empty() {
+                    if stage.approvers.is_empty() && stage.approver_roles.is_empty() {
                         issues.push(Issue::error(
                             "approval_stage_without_approvers",
                             &spath,
