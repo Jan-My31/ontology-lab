@@ -7,16 +7,21 @@
 //!
 //! 组织/角色/成员与权限判定由 `onto-auth` 提供，接口在 `/api/auth/*`，独立 SQLite。
 //!
-//! 账号与会话（也在 `/api/auth/*`）：`POST /api/auth/users` 建账号、`POST /api/auth/login`
-//! 签发会话令牌（响应体 `token` 只在登录时出现一次，同时写 `Set-Cookie: onto_session=...;
-//! HttpOnly; SameSite=Lax; Max-Age=<ttl>`），后续请求用 `Authorization: Bearer <token>`
-//! 或 `onto_session` Cookie 识别身份；`GET /api/auth/me` 查看当前会话、`POST /api/auth/logout`
-//! 幂等撤销并清 Cookie、`GET /api/auth/audit` 查询审计（登录/登出/账号与组织写操作）。
+//! 账号与会话（也在 `/api/auth/*`）：`POST /api/auth/users` 建账号（首个用户自动为平台管理员）、
+//! `POST /api/auth/login` 签发会话令牌（响应体 `token` 只在登录时出现一次，同时写
+//! `Set-Cookie: onto_session=...; HttpOnly; SameSite=Lax; Max-Age=<ttl>`），后续请求用
+//! `Authorization: Bearer <token>` 或 `onto_session` Cookie 识别身份；`GET /api/auth/me` 查看当前会话、
+//! `POST /api/auth/logout` 幂等撤销并清 Cookie、`GET /api/auth/audit` 查询审计（登录/登出/账号与组织写操作）。
+//!
+//! 三期账号治理：`GET/PATCH /api/auth/users/{uid}`、`POST /api/auth/users/{uid}/password`（管理员重置）、
+//! `POST /api/auth/me/password`（自助改密，撤销其它会话）、`GET /api/auth/sessions` 与
+//! `DELETE /api/auth/sessions/{sid}`（列出/撤销会话）；角色支持 `inherits` 权限继承（防环）。
 //!
 //! 是否强制鉴权由 [`ApiOptions::require_auth`] 控制（服务入口读 `ONTO_AUTH_REQUIRED`）：
-//! 为真时，业务写接口（本体、实例、关系、执行、审批、补偿）与认证管理接口要求有效会话，
-//! 执行/审批的 actor、approver 由会话推导（请求体留空取会话身份，填了别的身份返回 403
-//! `ACTOR_MISMATCH`）；读接口与 `/api/auth/check` 保持开放。登录会话有效期由
+//! 为真时，业务写接口（本体、实例、关系、执行、审批、补偿）要求有效会话，认证管理接口
+//! （组织/角色/成员/用户/审计）要求**平台管理员**会话（403 `ADMIN_REQUIRED`）；执行/审批的
+//! actor、approver 由会话推导（请求体留空取会话身份，填了别的身份返回 403 `ACTOR_MISMATCH`）；
+//! 业务读接口与 `/api/auth/check` 保持开放；自助改密与会话管理要求任意有效会话。登录会话有效期由
 //! [`ApiOptions::session_ttl_seconds`] 控制（`ONTO_SESSION_TTL`）。
 //!
 //! 多级会签：`POST .../approvals/{aid}/approve` 在某级通过后若还有后续审批级，返回 202 与
@@ -29,7 +34,7 @@ use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use onto_auth::{AuthError, AuthStore};
 use onto_core::{Diff, Issue, Ontology, Severity, diff};
@@ -197,9 +202,23 @@ where
             "/api/auth/users",
             get(auth_routes::list_users).post(auth_routes::create_user),
         )
+        .route(
+            "/api/auth/users/{uid}",
+            get(auth_routes::get_user).patch(auth_routes::update_user),
+        )
+        .route(
+            "/api/auth/users/{uid}/password",
+            post(auth_routes::reset_password),
+        )
         .route("/api/auth/login", post(auth_routes::login))
         .route("/api/auth/me", get(auth_routes::me))
+        .route("/api/auth/me/password", post(auth_routes::change_password))
         .route("/api/auth/logout", post(auth_routes::logout))
+        .route("/api/auth/sessions", get(auth_routes::list_sessions))
+        .route(
+            "/api/auth/sessions/{sid}",
+            delete(auth_routes::revoke_session),
+        )
         .route("/api/auth/audit", get(auth_routes::list_audit))
         .fallback(route_not_found)
         .with_state(state)

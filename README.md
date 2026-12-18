@@ -171,7 +171,7 @@ cargo check -p onto-store --features postgres,mysql,nebula --all-targets    # �
 | **对象与知识服务**   | 对象搜索、详情、关系与图谱探索；通过 REST API、SDK、MCP 提供服务。                    | `onto-store`（实例、关系、as-of）；`onto-api`（axum REST：本体/版本差异、实例、关系、血缘、动作执行/回执/审批）；搜索索引与 MCP 未做          | 部分  |
 | **业务逻辑与执行**   | 用函数配置计算、指标、规则和 Action，支持测试、批量执行、审批和自动化，在执行中心追踪参数、状态、结果及外部回执。 | `src/actions` 动作账本与审批（ObjectStack 侧）；`onto-exec`（Rust）：函数库、动作表达式、幂等执行账本、多级会签与超时升级、审批锁与批准写回、原路补偿、批量执行（阶段一/二/三） | 部分  |
 | **本体应用**      | 用同一套本体构建业务页面、看板与智能体，把对象列表、详情、表单与授权 Action 组合。                | `web/`（React 交付工作台）                                                                               | 部分  |
-| **治理与平台管理**   | 组织、角色、资源权限与敏感数据控制贯穿建模、发布与运行；变更影响可检查、运行可审计。                   | `onto-core::version`（版本与影响面）+ `onto-api` 差异接口；`onto-auth`（Rust）：组织/角色/成员/权限模式判定、用户与 PBKDF2 口令、登录会话令牌、审计日志、`ONTO_AUTH_REQUIRED` 强制鉴权 + `/api/auth/*`（一期+二期，55+45 步实测，45 步为强制鉴权模式）；角色继承、条件权限、超级管理员未做 | 部分  |
+| **治理与平台管理**   | 组织、角色、资源权限与敏感数据控制贯穿建模、发布与运行；变更影响可检查、运行可审计。                   | `onto-core::version`（版本与影响面）+ `onto-api` 差异接口；`onto-auth`（Rust）：组织/角色/成员/权限模式判定、角色继承（`inherits`）、用户与 PBKDF2 口令、平台管理员与会话/口令管理（`is_admin`、会话列表与撤销、自助改密与管理员重置）、审计日志、`ONTO_AUTH_REQUIRED` 强制鉴权 + `/api/auth/*`（一期+二期+三期，55+45+64 步实测，后两组为强制鉴权模式，另含重启核对与兼容回归）；条件权限与拒绝规则、资源级授权、跨组织继承、OIDC/SSO、令牌刷新未做 | 部分  |
 
 ## 定义业务语义
 
@@ -230,8 +230,8 @@ cargo check -p onto-store --features postgres,mysql,nebula --all-targets    # �
 | [`docs/rust-port.md`](docs/rust-port.md)               | rust-anything 移植 `buildNgl` 的全过程与性能结论 |
 | [`docs/onto-api.md`](docs/onto-api.md)                 | onto-api 接口清单、错误码与 26 步真实请求实测         |
 | [`docs/onto-exec.md`](docs/onto-exec.md)               | 动作表达式、函数库、幂等账本、审批与补偿、批量执行、多级会签（35+31+29 步实测）  |
-| [`docs/onto-auth.md`](docs/onto-auth.md)               | 组织、角色、权限判定、用户、登录会话、审计与强制鉴权（55+45 步实测 + 重启核对） |
-| [`../运行记录.md`](../运行记录.md)                             | 逐章实测记录（第 1–23 章）                      |
+| [`docs/onto-auth.md`](docs/onto-auth.md)               | 组织、角色、权限判定、角色继承、用户、平台管理员、登录会话、审计与强制鉴权（55+45+64 步实测 + 重启核对） |
+| [`../运行记录.md`](../运行记录.md)                             | 逐章实测记录（第 1–24 章）                      |
 | [`../evidence/`](../evidence/)                         | 原始请求响应与前端截屏                           |
 
 
@@ -264,7 +264,7 @@ cargo check -p onto-store --features postgres,mysql,nebula --all-targets    # �
 │       ├── onto-core/       本体模型、结构校验、版本与影响面
 │       ├── onto-store/      Backend trait + SQLite/PostgreSQL/MySQL/NebulaGraph
 │       ├── onto-exec/       动作表达式、函数库、幂等执行账本、审批（多级会签与超时升级）、补偿、批量执行
-│       ├── onto-auth/       组织、角色、成员、权限模式判定、用户、登录会话、审计（独立 SQLite）
+│       ├── onto-auth/       组织、角色（含继承）、成员、权限模式判定、用户、平台管理员、登录会话与口令管理、审计（独立 SQLite）
 │       └── onto-api/        axum REST（本体/实例/关系/动作/审批/认证）+ 可执行入口
 ├── rust/
 │   └── build-ngl-rs/        rust-anything 移植单元（gate 通过）
@@ -290,7 +290,8 @@ cargo check -p onto-store --features postgres,mysql,nebula --all-targets    # �
 - [ ] `onto-ingest`：数据源、映射、抽取、实体对齐
 - [x] `onto-auth` 一期：组织、角色、成员绑定、权限模式判定 + `/api/auth/*`（55 步实测）
 - [x] `onto-auth` 二期：用户与 PBKDF2 口令、登录会话与令牌（Bearer/Cookie）、`ONTO_AUTH_REQUIRED` 执行接口强制鉴权、审计日志（45 步实测）
-- [ ] `onto-auth` 三期候选：角色继承与条件权限、超级管理员与资源级管理权限、令牌刷新与多设备会话管理
+- [x] `onto-auth` 三期：角色继承（防环与删除清理）、平台管理员与末位保护、会话列表/撤销、自助改密与管理员重置口令、旧库自动补列迁移（64 步实测 + 重启核对）
+- [ ] `onto-auth` 后续候选：条件权限与拒绝规则、资源级/对象级授权、跨组织继承、成员/用户删除与停用、密码强度与过期策略、令牌刷新与滑动过期、登录限流锁定、OIDC/SSO、审计归档导出
 - [ ] 压测与 Schema 变更影响面分析
 
 ## 贡献

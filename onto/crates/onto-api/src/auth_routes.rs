@@ -3,10 +3,13 @@
 //! 只做参数解包、会话守卫与审计记账，业务规则（id 生成、去重、校验、匹配、密码哈希）全在
 //! `onto-auth`。认证库独立成锁：这些 handler 只锁 `state.auth`，不触碰存储/执行器。
 //!
-//! 开启 [`crate::ApiOptions::require_auth`] 时，除 `check`、`login`、`logout` 与首次引导建号外，
-//! 其余组织/角色/成员/用户/审计接口都要求有效会话；既有写操作成功后尽力写审计（失败不影响响应）。
+//! 开启 [`crate::ApiOptions::require_auth`] 时，管理接口（组织/角色/成员/用户/审计）要求
+//! **平台管理员**会话（首个无用户时创建的用户自动为管理员）；`check`、`login`、`logout`、
+//! `me`、自助改密与会话列表/撤销保持对任意已登录用户开放（自助接口始终要求有效会话）。
 
-use crate::auth_guard::{audit_actor, resolve_from_headers, token_from_headers};
+use crate::auth_guard::{
+    audit_actor, require_admin_from_headers, resolve_from_headers, token_from_headers,
+};
 use crate::{ApiError, ApiState, body_json, lock, query_params};
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
@@ -14,7 +17,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use onto_auth::{
     AuthStore, CheckResult, LoginResult, Membership, NewOrganization, NewRole, NewUser,
-    Organization, Role, UpdateOrganization, UpdateRole, User,
+    Organization, Role, UpdateOrganization, UpdateRole, UpdateUser, User,
 };
 use onto_store::Backend;
 use serde::{Deserialize, Serialize};
@@ -27,14 +30,14 @@ fn count_of<T: Serialize>(key: &str, rows: Vec<T>) -> serde_json::Value {
     serde_json::Value::Object(map)
 }
 
-/// 开启强制鉴权时要求有效会话；关闭时放行。
-fn ensure_session_when_enforced<B: Backend + Send>(
+/// 开启强制鉴权时要求平台管理员会话；关闭时放行（本地开发/演示模式）。
+fn ensure_admin_when_enforced<B: Backend + Send>(
     state: &ApiState<B>,
     auth: &AuthStore,
     headers: &HeaderMap,
 ) -> Result<(), ApiError> {
     if state.options.require_auth {
-        resolve_from_headers(auth, headers)?;
+        require_admin_from_headers(auth, headers)?;
     }
     Ok(())
 }
@@ -54,7 +57,7 @@ pub(crate) async fn create_org<B: Backend + Send>(
 ) -> Result<(StatusCode, Json<Organization>), ApiError> {
     let body = body_json(body)?;
     let mut auth = lock(&state.auth)?;
-    ensure_session_when_enforced(&state, &auth, &headers)?;
+    ensure_admin_when_enforced(&state, &auth, &headers)?;
     let org = auth.create_org(body).map_err(ApiError::from_auth)?;
     record(
         &auth,
@@ -71,7 +74,7 @@ pub(crate) async fn list_orgs<B: Backend + Send>(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = lock(&state.auth)?;
-    ensure_session_when_enforced(&state, &auth, &headers)?;
+    ensure_admin_when_enforced(&state, &auth, &headers)?;
     let rows = auth.list_orgs().map_err(ApiError::from_auth)?;
     Ok(Json(count_of("organizations", rows)))
 }
@@ -82,7 +85,7 @@ pub(crate) async fn get_org<B: Backend + Send>(
     headers: HeaderMap,
 ) -> Result<Json<Organization>, ApiError> {
     let auth = lock(&state.auth)?;
-    ensure_session_when_enforced(&state, &auth, &headers)?;
+    ensure_admin_when_enforced(&state, &auth, &headers)?;
     auth.get_org(&oid).map(Json).map_err(ApiError::from_auth)
 }
 
@@ -94,7 +97,7 @@ pub(crate) async fn update_org<B: Backend + Send>(
 ) -> Result<Json<Organization>, ApiError> {
     let body = body_json(body)?;
     let mut auth = lock(&state.auth)?;
-    ensure_session_when_enforced(&state, &auth, &headers)?;
+    ensure_admin_when_enforced(&state, &auth, &headers)?;
     let org = auth.update_org(&oid, body).map_err(ApiError::from_auth)?;
     record(
         &auth,
@@ -112,7 +115,7 @@ pub(crate) async fn delete_org<B: Backend + Send>(
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
     let mut auth = lock(&state.auth)?;
-    ensure_session_when_enforced(&state, &auth, &headers)?;
+    ensure_admin_when_enforced(&state, &auth, &headers)?;
     auth.delete_org(&oid).map_err(ApiError::from_auth)?;
     record(
         &auth,
@@ -134,7 +137,7 @@ pub(crate) async fn create_role<B: Backend + Send>(
 ) -> Result<(StatusCode, Json<Role>), ApiError> {
     let body = body_json(body)?;
     let mut auth = lock(&state.auth)?;
-    ensure_session_when_enforced(&state, &auth, &headers)?;
+    ensure_admin_when_enforced(&state, &auth, &headers)?;
     let role = auth.create_role(&oid, body).map_err(ApiError::from_auth)?;
     record(
         &auth,
@@ -152,7 +155,7 @@ pub(crate) async fn list_roles<B: Backend + Send>(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = lock(&state.auth)?;
-    ensure_session_when_enforced(&state, &auth, &headers)?;
+    ensure_admin_when_enforced(&state, &auth, &headers)?;
     let rows = auth.list_roles(&oid).map_err(ApiError::from_auth)?;
     Ok(Json(count_of("roles", rows)))
 }
@@ -163,7 +166,7 @@ pub(crate) async fn get_role<B: Backend + Send>(
     headers: HeaderMap,
 ) -> Result<Json<Role>, ApiError> {
     let auth = lock(&state.auth)?;
-    ensure_session_when_enforced(&state, &auth, &headers)?;
+    ensure_admin_when_enforced(&state, &auth, &headers)?;
     auth.get_role(&oid, &rid)
         .map(Json)
         .map_err(ApiError::from_auth)
@@ -177,7 +180,7 @@ pub(crate) async fn update_role<B: Backend + Send>(
 ) -> Result<Json<Role>, ApiError> {
     let body = body_json(body)?;
     let mut auth = lock(&state.auth)?;
-    ensure_session_when_enforced(&state, &auth, &headers)?;
+    ensure_admin_when_enforced(&state, &auth, &headers)?;
     let role = auth
         .update_role(&oid, &rid, body)
         .map_err(ApiError::from_auth)?;
@@ -197,7 +200,7 @@ pub(crate) async fn delete_role<B: Backend + Send>(
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
     let mut auth = lock(&state.auth)?;
-    ensure_session_when_enforced(&state, &auth, &headers)?;
+    ensure_admin_when_enforced(&state, &auth, &headers)?;
     auth.delete_role(&oid, &rid).map_err(ApiError::from_auth)?;
     record(
         &auth,
@@ -225,7 +228,7 @@ pub(crate) async fn set_member_roles<B: Backend + Send>(
 ) -> Result<Json<Membership>, ApiError> {
     let body = body_json(body)?;
     let mut auth = lock(&state.auth)?;
-    ensure_session_when_enforced(&state, &auth, &headers)?;
+    ensure_admin_when_enforced(&state, &auth, &headers)?;
     let membership = auth
         .set_member_roles(&oid, &actor, body.roles)
         .map_err(ApiError::from_auth)?;
@@ -245,7 +248,7 @@ pub(crate) async fn list_members<B: Backend + Send>(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = lock(&state.auth)?;
-    ensure_session_when_enforced(&state, &auth, &headers)?;
+    ensure_admin_when_enforced(&state, &auth, &headers)?;
     let rows = auth.list_members(&oid).map_err(ApiError::from_auth)?;
     Ok(Json(count_of("members", rows)))
 }
@@ -256,7 +259,7 @@ pub(crate) async fn get_member<B: Backend + Send>(
     headers: HeaderMap,
 ) -> Result<Json<Membership>, ApiError> {
     let auth = lock(&state.auth)?;
-    ensure_session_when_enforced(&state, &auth, &headers)?;
+    ensure_admin_when_enforced(&state, &auth, &headers)?;
     auth.get_member(&oid, &actor)
         .map(Json)
         .map_err(ApiError::from_auth)
@@ -268,7 +271,7 @@ pub(crate) async fn remove_member<B: Backend + Send>(
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
     let mut auth = lock(&state.auth)?;
-    ensure_session_when_enforced(&state, &auth, &headers)?;
+    ensure_admin_when_enforced(&state, &auth, &headers)?;
     auth.remove_member(&oid, &actor)
         .map_err(ApiError::from_auth)?;
     record(
@@ -315,12 +318,13 @@ pub(crate) async fn list_users<B: Backend + Send>(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = lock(&state.auth)?;
-    ensure_session_when_enforced(&state, &auth, &headers)?;
+    ensure_admin_when_enforced(&state, &auth, &headers)?;
     let rows = auth.list_users().map_err(ApiError::from_auth)?;
     Ok(Json(count_of("users", rows)))
 }
 
-/// 建用户：强制鉴权时，库里还没有任何用户允许无令牌引导建首个账号，之后必须带有效会话。
+/// 建用户：强制鉴权时，库里还没有任何用户允许无令牌引导建首个账号（自动成为平台管理员），
+/// 其余情况要求平台管理员会话。
 pub(crate) async fn create_user<B: Backend + Send>(
     State(state): State<ApiState<B>>,
     headers: HeaderMap,
@@ -331,7 +335,7 @@ pub(crate) async fn create_user<B: Backend + Send>(
     if state.options.require_auth {
         let users_empty = auth.list_users().map_err(ApiError::from_auth)?.is_empty();
         if !users_empty {
-            resolve_from_headers(&auth, &headers)?;
+            require_admin_from_headers(&auth, &headers)?;
         }
     }
     let user = auth.create_user(body).map_err(ApiError::from_auth)?;
@@ -340,9 +344,139 @@ pub(crate) async fn create_user<B: Backend + Send>(
         &headers,
         "auth.user.create",
         &format!("user:{}", user.id),
-        &format!("email={} actor={}", user.email, user.actor),
+        &format!(
+            "email={} actor={} is_admin={}",
+            user.email, user.actor, user.is_admin
+        ),
     );
     Ok((StatusCode::CREATED, Json(user)))
+}
+
+/// 读取单个用户（强制鉴权下仅管理员）。
+pub(crate) async fn get_user<B: Backend + Send>(
+    State(state): State<ApiState<B>>,
+    Path(uid): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<User>, ApiError> {
+    let auth = lock(&state.auth)?;
+    ensure_admin_when_enforced(&state, &auth, &headers)?;
+    auth.get_user(&uid).map(Json).map_err(ApiError::from_auth)
+}
+
+/// 局部更新用户：`name` 与 `is_admin`；不能降级最后一个管理员（409 `LAST_ADMIN`）。
+pub(crate) async fn update_user<B: Backend + Send>(
+    State(state): State<ApiState<B>>,
+    Path(uid): Path<String>,
+    headers: HeaderMap,
+    body: Result<Json<UpdateUser>, JsonRejection>,
+) -> Result<Json<User>, ApiError> {
+    let body = body_json(body)?;
+    let mut auth = lock(&state.auth)?;
+    ensure_admin_when_enforced(&state, &auth, &headers)?;
+    let user = auth.update_user(&uid, body).map_err(ApiError::from_auth)?;
+    record(
+        &auth,
+        &headers,
+        "auth.user.update",
+        &format!("user:{}", user.id),
+        &format!("name={} is_admin={}", user.name, user.is_admin),
+    );
+    Ok(Json(user))
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct ResetPasswordBody {
+    pub new_password: String,
+}
+
+/// 管理员重置指定用户口令：撤销该用户全部会话；204。
+pub(crate) async fn reset_password<B: Backend + Send>(
+    State(state): State<ApiState<B>>,
+    Path(uid): Path<String>,
+    headers: HeaderMap,
+    body: Result<Json<ResetPasswordBody>, JsonRejection>,
+) -> Result<StatusCode, ApiError> {
+    let body = body_json(body)?;
+    let mut auth = lock(&state.auth)?;
+    ensure_admin_when_enforced(&state, &auth, &headers)?;
+    auth.set_password(&uid, &body.new_password)
+        .map_err(ApiError::from_auth)?;
+    record(
+        &auth,
+        &headers,
+        "auth.user.password.reset",
+        &format!("user:{uid}"),
+        "",
+    );
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct ChangePasswordBody {
+    pub current_password: String,
+    pub new_password: String,
+}
+
+/// 自助改密：始终要求有效会话；保留当前会话、撤销该用户其它会话；204。
+pub(crate) async fn change_password<B: Backend + Send>(
+    State(state): State<ApiState<B>>,
+    headers: HeaderMap,
+    body: Result<Json<ChangePasswordBody>, JsonRejection>,
+) -> Result<StatusCode, ApiError> {
+    let body = body_json(body)?;
+    let mut auth = lock(&state.auth)?;
+    let (session, user) = resolve_from_headers(&auth, &headers)?;
+    auth.change_password(
+        &user.id,
+        &body.current_password,
+        &body.new_password,
+        &session.id,
+    )
+    .map_err(ApiError::from_auth)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct SessionsQuery {
+    pub user_id: Option<String>,
+}
+
+/// 会话列表：默认列当前用户自己的会话（含已撤销，`created_at DESC`）；管理员可带 `user_id` 查他人。
+pub(crate) async fn list_sessions<B: Backend + Send>(
+    State(state): State<ApiState<B>>,
+    headers: HeaderMap,
+    query: Result<Query<SessionsQuery>, QueryRejection>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let q = query_params(query)?;
+    let auth = lock(&state.auth)?;
+    let (session, user) = resolve_from_headers(&auth, &headers)?;
+    let target = q.user_id.unwrap_or_else(|| user.id.clone());
+    if target != user.id && !user.is_admin {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "ADMIN_REQUIRED",
+            "只能查看自己的会话",
+        ));
+    }
+    let rows = auth.list_sessions(&target).map_err(ApiError::from_auth)?;
+    let mut map = serde_json::Map::new();
+    map.insert("count".into(), serde_json::json!(rows.len()));
+    map.insert("sessions".into(), serde_json::json!(rows));
+    map.insert("current_session_id".into(), serde_json::json!(session.id));
+    Ok(Json(serde_json::Value::Object(map)))
+}
+
+/// 撤销指定会话：本人或平台管理员；204（幂等）。
+pub(crate) async fn revoke_session<B: Backend + Send>(
+    State(state): State<ApiState<B>>,
+    Path(sid): Path<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    let mut auth = lock(&state.auth)?;
+    let (_session, user) = resolve_from_headers(&auth, &headers)?;
+    auth.revoke_session(&sid, &user.id, user.is_admin)
+        .map_err(ApiError::from_auth)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---------- 登录会话 ----------
@@ -427,7 +561,7 @@ pub(crate) async fn list_audit<B: Backend + Send>(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let q = query_params(query)?;
     let auth = lock(&state.auth)?;
-    ensure_session_when_enforced(&state, &auth, &headers)?;
+    ensure_admin_when_enforced(&state, &auth, &headers)?;
     let rows = auth
         .list_audit(q.limit.unwrap_or(100), q.action.as_deref())
         .map_err(ApiError::from_auth)?;

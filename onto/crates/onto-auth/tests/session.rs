@@ -843,6 +843,7 @@ fn public_types_serde_contract() {
         email: "alice@example.com".into(),
         name: "Alice".into(),
         actor: "alice".into(),
+        is_admin: false,
         created_at: "2026-01-01T00:00:00Z".into(),
         updated_at: "2026-01-01T00:00:00Z".into(),
     };

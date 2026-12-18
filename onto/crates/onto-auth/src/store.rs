@@ -3,6 +3,7 @@
 use crate::password;
 use crate::*;
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -186,6 +187,114 @@ fn decode_strings(text: &str) -> Result<Vec<String>, AuthError> {
     serde_json::from_str(text).map_err(json_err)
 }
 
+/// 旧库自动补列：`PRAGMA table_info` 查不到该列时执行 `ALTER TABLE ... ADD COLUMN`。
+/// 返回是否真的新增了列（用于迁移后置数据修正）。
+fn ensure_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    ddl_type: &str,
+) -> Result<bool, AuthError> {
+    let sql = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&sql).map_err(backend_err)?;
+    let columns = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(backend_err)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(backend_err)?;
+    if columns.iter().any(|name| name == column) {
+        return Ok(false);
+    }
+    let sql = format!("ALTER TABLE {table} ADD COLUMN {column} {ddl_type}");
+    conn.execute(&sql, []).map_err(backend_err)?;
+    Ok(true)
+}
+
+/// 读取某组织全部角色的继承关系（`role_id -> inherits`）。
+fn load_inherits_map(
+    conn: &Connection,
+    org_id: &str,
+) -> Result<BTreeMap<String, Vec<String>>, AuthError> {
+    let mut stmt = conn
+        .prepare("SELECT id, inherits FROM roles WHERE organization_id = ?1")
+        .map_err(backend_err)?;
+    let rows = stmt
+        .query_map(params![org_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(backend_err)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(backend_err)?;
+    let mut map = BTreeMap::new();
+    for (id, raw) in rows {
+        map.insert(id, decode_strings(&raw)?);
+    }
+    Ok(map)
+}
+
+/// 继承图里是否存在环（三色 DFS）。
+fn inherits_has_cycle(edges: &BTreeMap<String, Vec<String>>) -> bool {
+    // 0 未访问，1 访问中，2 已完成
+    fn visit(
+        node: &str,
+        edges: &BTreeMap<String, Vec<String>>,
+        state: &mut BTreeMap<String, u8>,
+    ) -> bool {
+        match state.get(node).copied().unwrap_or(0) {
+            1 => return true,
+            2 => return false,
+            _ => {}
+        }
+        state.insert(node.to_string(), 1);
+        if let Some(parents) = edges.get(node) {
+            for parent in parents {
+                if visit(parent, edges, state) {
+                    return true;
+                }
+            }
+        }
+        state.insert(node.to_string(), 2);
+        false
+    }
+    let mut state = BTreeMap::new();
+    let keys: Vec<String> = edges.keys().cloned().collect();
+    keys.iter().any(|node| visit(node, edges, &mut state))
+}
+
+/// 校验并归一继承角色 id 列表：去重保序；目标必须属于同组织；合并后的继承图不能成环。
+fn normalize_inherits(
+    conn: &Connection,
+    org_id: &str,
+    raw: Vec<String>,
+    self_id: Option<&str>,
+) -> Result<Vec<String>, AuthError> {
+    let mut inherits: Vec<String> = Vec::new();
+    for role_id in raw {
+        let mut edges = load_inherits_map(conn, org_id)?;
+        if !edges.contains_key(&role_id) {
+            return Err(AuthError::new(
+                400,
+                "ROLE_NOT_IN_ORG",
+                format!("继承的角色不存在或不属于该组织：{role_id}"),
+            ));
+        }
+        if !inherits.contains(&role_id) {
+            inherits.push(role_id.clone());
+        }
+        if let Some(self_id) = self_id {
+            edges.insert(self_id.to_string(), inherits.clone());
+        }
+        if inherits_has_cycle(&edges) {
+            return Err(AuthError::new(
+                400,
+                "ROLE_INHERITANCE_CYCLE",
+                format!("角色继承关系不能成环：{role_id}"),
+            ));
+        }
+    }
+    Ok(inherits)
+}
+
 fn org_exists(conn: &Connection, id: &str) -> Result<bool, AuthError> {
     let found = conn
         .query_row(
@@ -224,6 +333,7 @@ struct RoleRow {
     label: String,
     description: String,
     permissions: String,
+    inherits: String,
     created_at: String,
     updated_at: String,
 }
@@ -237,13 +347,15 @@ impl RoleRow {
             label: row.get(3)?,
             description: row.get(4)?,
             permissions: row.get(5)?,
-            created_at: row.get(6)?,
-            updated_at: row.get(7)?,
+            inherits: row.get(6)?,
+            created_at: row.get(7)?,
+            updated_at: row.get(8)?,
         })
     }
 
     fn decode(self) -> Result<Role, AuthError> {
         let permissions = decode_strings(&self.permissions)?;
+        let inherits = decode_strings(&self.inherits)?;
         Ok(Role {
             id: self.id,
             organization_id: self.organization_id,
@@ -251,6 +363,7 @@ impl RoleRow {
             label: self.label,
             description: self.description,
             permissions,
+            inherits,
             created_at: self.created_at,
             updated_at: self.updated_at,
         })
@@ -258,7 +371,7 @@ impl RoleRow {
 }
 
 const ROLE_COLUMNS: &str =
-    "id, organization_id, name, label, description, permissions, created_at, updated_at";
+    "id, organization_id, name, label, description, permissions, inherits, created_at, updated_at";
 
 fn fetch_role(conn: &Connection, org_id: &str, role_id: &str) -> Result<Role, AuthError> {
     let sql = format!("SELECT {ROLE_COLUMNS} FROM roles WHERE id = ?1 AND organization_id = ?2");
@@ -350,7 +463,7 @@ fn fetch_membership(
 
 // ---------- 用户 / 会话 / 审计辅助 ----------
 
-const USER_COLUMNS: &str = "id, email, name, actor, created_at, updated_at";
+const USER_COLUMNS: &str = "id, email, name, actor, is_admin, created_at, updated_at";
 
 fn user_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<User> {
     Ok(User {
@@ -358,8 +471,9 @@ fn user_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<User> {
         email: row.get(1)?,
         name: row.get(2)?,
         actor: row.get(3)?,
-        created_at: row.get(4)?,
-        updated_at: row.get(5)?,
+        is_admin: row.get::<_, i64>(4)? != 0,
+        created_at: row.get(5)?,
+        updated_at: row.get(6)?,
     })
 }
 
@@ -440,6 +554,40 @@ fn actor_taken(conn: &Connection, actor: &str) -> Result<bool, AuthError> {
     Ok(found.is_some())
 }
 
+fn user_count(conn: &Connection) -> Result<i64, AuthError> {
+    conn.query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))
+        .map_err(backend_err)
+}
+
+fn admin_count(conn: &Connection) -> Result<i64, AuthError> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM users WHERE is_admin != 0",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(backend_err)
+}
+
+fn fetch_password_hash(conn: &Connection, user_id: &str) -> Result<String, AuthError> {
+    conn.query_row(
+        "SELECT password_hash FROM users WHERE id = ?1",
+        params![user_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(backend_err)?
+    .ok_or_else(|| AuthError::new(404, "USER_NOT_FOUND", format!("用户 {user_id} 不存在")))
+}
+
+const SESSION_COLUMNS: &str = "id, user_id, actor, created_at, expires_at, revoked_at";
+
+fn fetch_session(conn: &Connection, session_id: &str) -> Result<Option<Session>, AuthError> {
+    let sql = format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE id = ?1");
+    conn.query_row(&sql, params![session_id], session_from_row)
+        .optional()
+        .map_err(backend_err)
+}
+
 fn fetch_user(conn: &Connection, id: &str) -> Result<User, AuthError> {
     let sql = format!("SELECT {USER_COLUMNS} FROM users WHERE id = ?1");
     conn.query_row(&sql, params![id], user_from_row)
@@ -454,7 +602,7 @@ fn fetch_user_credentials(
 ) -> Result<Option<(User, String)>, AuthError> {
     let sql = format!("SELECT {USER_COLUMNS}, password_hash FROM users WHERE email = ?1");
     conn.query_row(&sql, params![email], |row| {
-        Ok((user_from_row(row)?, row.get::<_, String>(6)?))
+        Ok((user_from_row(row)?, row.get::<_, String>(7)?))
     })
     .optional()
     .map_err(backend_err)
@@ -551,6 +699,7 @@ impl AuthStore {
                  label TEXT NOT NULL DEFAULT '',
                  description TEXT NOT NULL DEFAULT '',
                  permissions TEXT NOT NULL,
+                 inherits TEXT NOT NULL DEFAULT '[]',
                  created_at TEXT NOT NULL,
                  updated_at TEXT NOT NULL,
                  UNIQUE(organization_id, name)
@@ -569,6 +718,7 @@ impl AuthStore {
                  name TEXT NOT NULL,
                  actor TEXT NOT NULL UNIQUE,
                  password_hash TEXT NOT NULL,
+                 is_admin INTEGER NOT NULL DEFAULT 0,
                  created_at TEXT NOT NULL,
                  updated_at TEXT NOT NULL
              );
@@ -594,6 +744,18 @@ impl AuthStore {
              CREATE INDEX IF NOT EXISTS auth_audit_by_at ON auth_audit(at);",
         )
         .map_err(backend_err)?;
+        // 三期列迁移：旧库补列后按默认值继续可用
+        ensure_column(&conn, "roles", "inherits", "TEXT NOT NULL DEFAULT '[]'")?;
+        let added_admin_column =
+            ensure_column(&conn, "users", "is_admin", "INTEGER NOT NULL DEFAULT 0")?;
+        if added_admin_column {
+            // 旧库已有用户但无管理员：把最早创建的用户提升为管理员，避免强制鉴权下无人可管理
+            conn.execute(
+                "UPDATE users SET is_admin = 1 WHERE id = (SELECT id FROM users ORDER BY created_at, id LIMIT 1)",
+                [],
+            )
+            .map_err(backend_err)?;
+        }
         Ok(Self { conn })
     }
 
@@ -709,10 +871,12 @@ impl AuthStore {
         let permissions = normalize_permissions(input.permissions)?;
         let permissions_json = encode_strings(&permissions)?;
         let id = new_id("role");
+        let inherits = normalize_inherits(&self.conn, org_id, input.inherits, None)?;
+        let inherits_json = encode_strings(&inherits)?;
         let now = now_iso();
         self.conn
             .execute(
-                "INSERT INTO roles (id, organization_id, name, label, description, permissions, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO roles (id, organization_id, name, label, description, permissions, inherits, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     id,
                     org_id,
@@ -720,6 +884,7 @@ impl AuthStore {
                     input.label,
                     input.description,
                     permissions_json,
+                    inherits_json,
                     now,
                     now
                 ],
@@ -732,6 +897,7 @@ impl AuthStore {
             label: input.label,
             description: input.description,
             permissions,
+            inherits,
             created_at: now.clone(),
             updated_at: now,
         })
@@ -786,16 +952,22 @@ impl AuthStore {
             Some(raw) => normalize_permissions(raw)?,
             None => existing.permissions,
         };
+        let inherits = match patch.inherits {
+            Some(raw) => normalize_inherits(&self.conn, org_id, raw, Some(role_id))?,
+            None => existing.inherits,
+        };
         let permissions_json = encode_strings(&permissions)?;
+        let inherits_json = encode_strings(&inherits)?;
         let updated_at = now_iso();
         self.conn
             .execute(
-                "UPDATE roles SET name = ?1, label = ?2, description = ?3, permissions = ?4, updated_at = ?5 WHERE id = ?6 AND organization_id = ?7",
+                "UPDATE roles SET name = ?1, label = ?2, description = ?3, permissions = ?4, inherits = ?5, updated_at = ?6 WHERE id = ?7 AND organization_id = ?8",
                 params![
                     name,
                     label,
                     description,
                     permissions_json,
+                    inherits_json,
                     updated_at,
                     role_id,
                     org_id
@@ -809,6 +981,7 @@ impl AuthStore {
             label,
             description,
             permissions,
+            inherits,
             created_at: existing.created_at,
             updated_at,
         })
@@ -851,6 +1024,30 @@ impl AuthStore {
                 tx.execute(
                     "UPDATE memberships SET roles = ?1, updated_at = ?2 WHERE organization_id = ?3 AND actor = ?4",
                     params![remaining_json, updated_at, org_id, actor],
+                )
+                .map_err(backend_err)?;
+            }
+        }
+        // 同步清理其它角色对已删角色的继承引用
+        let inheritors: Vec<(String, String)> = {
+            let mut stmt = tx
+                .prepare("SELECT id, inherits FROM roles WHERE organization_id = ?1")
+                .map_err(backend_err)?;
+            stmt.query_map(params![org_id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(backend_err)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(backend_err)?
+        };
+        for (other_id, inherits_json) in inheritors {
+            let inherits = decode_strings(&inherits_json)?;
+            if inherits.iter().any(|id| id == role_id) {
+                let remaining: Vec<String> =
+                    inherits.into_iter().filter(|id| id != role_id).collect();
+                let remaining_json = encode_strings(&remaining)?;
+                let updated_at = now_iso();
+                tx.execute(
+                    "UPDATE roles SET inherits = ?1, updated_at = ?2 WHERE id = ?3 AND organization_id = ?4",
+                    params![remaining_json, updated_at, other_id, org_id],
                 )
                 .map_err(backend_err)?;
             }
@@ -1022,7 +1219,10 @@ impl AuthStore {
         }
     }
 
-    /// 某组织内授予该权限的角色 id（按成员角色顺序，去重保序）。
+    /// 某组织内直接命中该权限的角色 id（沿成员角色的继承链广度优先展开，去重保序）。
+    ///
+    /// 顺序：成员绑定的角色按顺序在前，其后按继承链逐层展开；只有自身 `permissions`
+    /// 里有模式匹配目标权限的角色才计入。
     fn matched_roles_in_org(
         &self,
         org_id: &str,
@@ -1032,20 +1232,29 @@ impl AuthStore {
         let Some(membership) = fetch_membership(&self.conn, org_id, actor)? else {
             return Ok(Vec::new());
         };
+        let mut queue: VecDeque<String> = membership.roles.iter().cloned().collect();
+        let mut visited: Vec<String> = Vec::new();
         let mut matched: Vec<String> = Vec::new();
-        for role_id in &membership.roles {
-            if matched.contains(role_id) {
+        while let Some(role_id) = queue.pop_front() {
+            if visited.contains(&role_id) {
                 continue;
             }
-            let Some(role) = fetch_role_opt(&self.conn, org_id, role_id)? else {
+            visited.push(role_id.clone());
+            let Some(role) = fetch_role_opt(&self.conn, org_id, &role_id)? else {
                 continue;
             };
             if role
                 .permissions
                 .iter()
                 .any(|pattern| matches(pattern, permission))
+                && !matched.contains(&role_id)
             {
                 matched.push(role_id.clone());
+            }
+            for parent in &role.inherits {
+                if !visited.contains(parent) {
+                    queue.push_back(parent.clone());
+                }
             }
         }
         Ok(matched)
@@ -1054,6 +1263,8 @@ impl AuthStore {
     // ---------- 二期：用户 ----------
 
     /// 创建用户：邮箱归一为 trim + 小写并唯一；`actor` 唯一；密码加盐哈希入库；`name` 缺省回退 `actor`。
+    ///
+    /// 库中尚无任何用户时，创建的第一个用户自动成为平台管理员（`is_admin=true`）。
     pub fn create_user(&mut self, input: NewUser) -> Result<User, AuthError> {
         let email = normalize_email(&input.email);
         validate_email(&email, &input.email)?;
@@ -1075,12 +1286,22 @@ impl AuthStore {
             ));
         }
         let password_hash = password::hash_password(&input.password)?;
+        let is_admin = user_count(&self.conn)? == 0;
         let id = new_id("usr");
         let now = now_iso();
         self.conn
             .execute(
-                "INSERT INTO users (id, email, name, actor, password_hash, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![id, email, name, input.actor, password_hash, now, now],
+                "INSERT INTO users (id, email, name, actor, password_hash, is_admin, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    id,
+                    email,
+                    name,
+                    input.actor,
+                    password_hash,
+                    i64::from(is_admin),
+                    now,
+                    now
+                ],
             )
             .map_err(backend_err)?;
         Ok(User {
@@ -1088,6 +1309,7 @@ impl AuthStore {
             email,
             name,
             actor: input.actor,
+            is_admin,
             created_at: now.clone(),
             updated_at: now,
         })
@@ -1108,6 +1330,175 @@ impl AuthStore {
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(backend_err)?;
         Ok(rows)
+    }
+
+    // ---------- 三期：用户管理、口令与会话管理 ----------
+
+    /// 局部更新用户：`name` 非空且不超过 64 字符；`is_admin` 不允许把最后一个管理员降级（409 `LAST_ADMIN`）。
+    pub fn update_user(&mut self, id: &str, patch: UpdateUser) -> Result<User, AuthError> {
+        let existing = fetch_user(&self.conn, id)?;
+        let name = match patch.name {
+            Some(raw) => {
+                let name = raw.trim();
+                if name.is_empty() {
+                    return Err(AuthError::new(400, "INVALID_USER_NAME", "用户名称不能为空"));
+                }
+                if name.chars().count() > 64 {
+                    return Err(AuthError::new(
+                        400,
+                        "INVALID_USER_NAME",
+                        "用户名称最长 64 个字符",
+                    ));
+                }
+                name.to_string()
+            }
+            None => existing.name.clone(),
+        };
+        let is_admin = match patch.is_admin {
+            Some(false) if existing.is_admin && admin_count(&self.conn)? <= 1 => {
+                return Err(AuthError::new(
+                    409,
+                    "LAST_ADMIN",
+                    "至少保留一个平台管理员，不能降级最后一个管理员",
+                ));
+            }
+            Some(flag) => flag,
+            None => existing.is_admin,
+        };
+        let updated_at = now_iso();
+        self.conn
+            .execute(
+                "UPDATE users SET name = ?1, is_admin = ?2, updated_at = ?3 WHERE id = ?4",
+                params![name, i64::from(is_admin), updated_at, id],
+            )
+            .map_err(backend_err)?;
+        Ok(User {
+            id: existing.id,
+            email: existing.email,
+            name,
+            actor: existing.actor,
+            is_admin,
+            created_at: existing.created_at,
+            updated_at,
+        })
+    }
+
+    /// 管理员重置口令：校验新口令格式后重算哈希，并撤销该用户全部会话（含当前会话）。
+    pub fn set_password(&mut self, user_id: &str, new_password: &str) -> Result<(), AuthError> {
+        fetch_user(&self.conn, user_id)?;
+        validate_password(new_password)?;
+        let password_hash = password::hash_password(new_password)?;
+        let now = now_iso();
+        self.conn
+            .execute(
+                "UPDATE users SET password_hash = ?1, updated_at = ?2 WHERE id = ?3",
+                params![password_hash, now, user_id],
+            )
+            .map_err(backend_err)?;
+        self.conn
+            .execute(
+                "UPDATE sessions SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
+                params![now, user_id],
+            )
+            .map_err(backend_err)?;
+        Ok(())
+    }
+
+    /// 自助改密：校验新口令与当前口令，更新哈希并撤销**除 `keep_session_id` 外**的其它会话；写 `auth.password.change` 审计。
+    pub fn change_password(
+        &mut self,
+        user_id: &str,
+        current_password: &str,
+        new_password: &str,
+        keep_session_id: &str,
+    ) -> Result<(), AuthError> {
+        let user = fetch_user(&self.conn, user_id)?;
+        validate_password(new_password)?;
+        let current_hash = fetch_password_hash(&self.conn, user_id)?;
+        if !password::verify_password(current_password, &current_hash) {
+            return Err(AuthError::new(
+                400,
+                "INVALID_CURRENT_PASSWORD",
+                "当前密码不正确",
+            ));
+        }
+        let new_hash = password::hash_password(new_password)?;
+        let now = now_iso();
+        self.conn
+            .execute(
+                "UPDATE users SET password_hash = ?1, updated_at = ?2 WHERE id = ?3",
+                params![new_hash, now, user_id],
+            )
+            .map_err(backend_err)?;
+        self.conn
+            .execute(
+                "UPDATE sessions SET revoked_at = ?1 WHERE user_id = ?2 AND id != ?3 AND revoked_at IS NULL",
+                params![now, user_id, keep_session_id],
+            )
+            .map_err(backend_err)?;
+        let resource = format!("user:{user_id}");
+        let _ = self.record_audit(&user.actor, "auth.password.change", &resource, "ok", "");
+        Ok(())
+    }
+
+    /// 列出某用户的全部会话（含已撤销，按 `created_at DESC, id DESC`）；用户不存在 404 `USER_NOT_FOUND`。
+    pub fn list_sessions(&self, user_id: &str) -> Result<Vec<Session>, AuthError> {
+        fetch_user(&self.conn, user_id)?;
+        let sql = format!(
+            "SELECT {SESSION_COLUMNS} FROM sessions WHERE user_id = ?1 ORDER BY created_at DESC, id DESC"
+        );
+        let mut stmt = self.conn.prepare(&sql).map_err(backend_err)?;
+        let rows = stmt
+            .query_map(params![user_id], session_from_row)
+            .map_err(backend_err)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(backend_err)?;
+        Ok(rows)
+    }
+
+    /// 撤销指定会话：本人或平台管理员可操作；已撤销幂等返回；未知会话 404 `SESSION_NOT_FOUND`；
+    /// 非管理员撤销他人会话 403 `ADMIN_REQUIRED`。写 `auth.session.revoke` 审计。
+    pub fn revoke_session(
+        &mut self,
+        session_id: &str,
+        requester_user_id: &str,
+        requester_is_admin: bool,
+    ) -> Result<Session, AuthError> {
+        let requester = fetch_user(&self.conn, requester_user_id)?;
+        let Some(mut session) = fetch_session(&self.conn, session_id)? else {
+            return Err(AuthError::new(
+                404,
+                "SESSION_NOT_FOUND",
+                format!("会话不存在：{session_id}"),
+            ));
+        };
+        if session.user_id != requester_user_id && !requester_is_admin {
+            return Err(AuthError::new(
+                403,
+                "ADMIN_REQUIRED",
+                "只能查看或撤销自己的会话",
+            ));
+        }
+        if session.revoked_at.is_none() {
+            let revoked_at = now_iso();
+            self.conn
+                .execute(
+                    "UPDATE sessions SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
+                    params![revoked_at, session_id],
+                )
+                .map_err(backend_err)?;
+            session.revoked_at = Some(revoked_at);
+        }
+        let resource = format!("session:{session_id}");
+        let detail = format!("user={}", session.user_id);
+        let _ = self.record_audit(
+            &requester.actor,
+            "auth.session.revoke",
+            &resource,
+            "ok",
+            &detail,
+        );
+        Ok(session)
     }
 
     // ---------- 二期：登录会话 ----------
@@ -1196,7 +1587,7 @@ impl AuthStore {
             .conn
             .query_row(
                 "SELECT s.id, s.user_id, s.actor, s.created_at, s.expires_at, s.revoked_at, \
-                 u.id, u.email, u.name, u.actor, u.created_at, u.updated_at \
+                 u.id, u.email, u.name, u.actor, u.is_admin, u.created_at, u.updated_at \
                  FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?1",
                 params![token_hash],
                 |row| {
@@ -1207,8 +1598,9 @@ impl AuthStore {
                             email: row.get(7)?,
                             name: row.get(8)?,
                             actor: row.get(9)?,
-                            created_at: row.get(10)?,
-                            updated_at: row.get(11)?,
+                            is_admin: row.get::<_, i64>(10)? != 0,
+                            created_at: row.get(11)?,
+                            updated_at: row.get(12)?,
                         },
                     ))
                 },

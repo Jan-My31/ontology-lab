@@ -48,6 +48,7 @@ fn seed_role(store: &mut AuthStore, org_id: &str, name: &str, permissions: &[&st
                 label: format!("{name} 标签"),
                 description: format!("{name} 描述"),
                 permissions: permissions.iter().map(|p| (*p).to_string()).collect(),
+                inherits: Vec::new(),
             },
         )
         .expect("创建角色失败")
@@ -492,6 +493,7 @@ fn role_create_validates_and_dedupes_permissions() {
                     "report:export:pdf".into(),
                     "shift:read".into(),
                 ],
+                inherits: Vec::new(),
             },
         )
         .unwrap();

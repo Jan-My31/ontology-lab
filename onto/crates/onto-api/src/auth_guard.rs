@@ -56,6 +56,23 @@ pub(crate) fn resolve_from_headers(
     auth.resolve_session(&token).map_err(ApiError::from_auth)
 }
 
+/// 解析请求头里的会话并要求平台管理员：缺令牌/会话无效沿用认证层错误；
+/// 已登录但不是管理员 → 403 `ADMIN_REQUIRED`。
+pub(crate) fn require_admin_from_headers(
+    auth: &AuthStore,
+    headers: &HeaderMap,
+) -> Result<(Session, User), ApiError> {
+    let (session, user) = resolve_from_headers(auth, headers)?;
+    if !user.is_admin {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "ADMIN_REQUIRED",
+            "需要平台管理员权限",
+        ));
+    }
+    Ok((session, user))
+}
+
 /// 未开启强制鉴权时直接放行；开启时要求有效会话。锁在本函数内释放。
 pub(crate) fn require_session_if_enforced<B: Backend + Send>(
     state: &ApiState<B>,

@@ -15,8 +15,17 @@
 //! - 审计日志（[`AuditEntry`]）：登录/登出由存储自动记账（失败尽力而为），组织、角色、成员等操作由
 //!   调用方经 [`AuthStore::record_audit`] 写入，[`AuthStore::list_audit`] 按时间倒序分页查询。
 //!
+//! 三期覆盖：
+//! - 角色继承：`Role.inherits` 指向同组织的父角色（有序去重、防环），权限判定沿继承链展开，
+//!   `matched_roles` 返回继承闭包里直接命中权限模式（含 `*`）的角色；
+//! - 平台管理员：`User.is_admin`，首个创建的用户自动为管理员；[`AuthStore::update_user`] 禁止
+//!   降级最后一个管理员（409 `LAST_ADMIN`）；
+//! - 账号安全：管理员重置口令（[`AuthStore::set_password`]，撤销该用户全部会话）、自助改密
+//!   （[`AuthStore::change_password`]，撤销其它会话）、会话列表与撤销
+//!   （[`AuthStore::list_sessions`] / [`AuthStore::revoke_session`]）。
+//!
 //! 存储独立于本体库与执行账本：默认 SQLite 文件 `onto-auth.db`（`ONTO_AUTH_DB`），
-//! 也支持 `:memory:`；用户、会话、审计与一期组织/角色/成员同库。
+//! 也支持 `:memory:`；用户、会话、审计与一期组织/角色/成员同库，旧库自动补列迁移。
 
 mod password;
 pub mod permission;
@@ -58,7 +67,7 @@ pub struct UpdateOrganization {
     pub description: Option<String>,
 }
 
-/// 角色：某组织内的一组权限模式。
+/// 角色：某组织内的一组权限模式，可继承同组织的其它角色。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Role {
     pub id: String,
@@ -70,6 +79,9 @@ pub struct Role {
     pub description: String,
     #[serde(default)]
     pub permissions: Vec<String>,
+    /// 继承的同组织父角色 id（有序去重）；判定时沿继承链合并权限。
+    #[serde(default)]
+    pub inherits: Vec<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -84,6 +96,8 @@ pub struct NewRole {
     pub description: String,
     #[serde(default)]
     pub permissions: Vec<String>,
+    #[serde(default)]
+    pub inherits: Vec<String>,
 }
 
 /// 局部更新角色；`None` 字段保持不变。
@@ -97,6 +111,8 @@ pub struct UpdateRole {
     pub description: Option<String>,
     #[serde(default)]
     pub permissions: Option<Vec<String>>,
+    #[serde(default)]
+    pub inherits: Option<Vec<String>>,
 }
 
 /// 成员：`actor` 在某组织内绑定的角色 id 列表。
@@ -158,8 +174,20 @@ pub struct User {
     pub email: String,
     pub name: String,
     pub actor: String,
+    /// 平台管理员：强制鉴权时管理组织/角色/成员/用户/审计；首个创建的用户自动为管理员。
+    #[serde(default)]
+    pub is_admin: bool,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// 局部更新用户；`None` 字段保持不变。`name` 须非空且不超过 64 个字符。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateUser {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub is_admin: Option<bool>,
 }
 
 /// 新建用户入参。`name` 省略或为空白时回退为 `actor`。

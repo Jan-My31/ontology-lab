@@ -11,7 +11,7 @@
 | 对象与知识服务（实例、关系、as-of 遍历、血缘、REST） | `onto-store` + `onto-api` | 已实现：Backend trait + SQLite 实测 11 例，PostgreSQL / MySQL / NebulaGraph 编译通过；REST 11 接口测试 + 真实请求实测 |
 | 数据集成与知识构建（数据源、映射、抽取、实体对齐、血缘） | `onto-ingest` | 未开始（关系与来源写入已由 `onto-store` 提供） |
 | 业务逻辑与执行（函数库、动作表达式、幂等执行账本、审批、补偿、批量执行、多级会签） | `onto-exec` + `onto-api` | 阶段一/二/三已实现：函数库、动作定义/条件与赋值表达式、幂等回执、审批锁与批准写回、多级会签与超时升级、原路补偿、批量执行；core 19 + exec 27 单测、26 HTTP 测试、35+31+29 步真实请求实测；执行中心页面/外部调用/补偿重试队列/定时升级扫描未做 |
-| 治理与平台管理（组织、角色、权限、用户、登录会话、审计） | `onto-auth` + `onto-api` | 一期/二期已实现：组织/角色/成员绑定/权限模式判定、用户与 PBKDF2 口令、登录会话令牌、审计日志、`ONTO_AUTH_REQUIRED` 强制鉴权 + `/api/auth/*`；auth 36 单测 + 26 HTTP 测试 + 55+45 步实测；角色继承、条件权限、超级管理员未做 |
+| 治理与平台管理（组织、角色、权限、角色继承、用户、平台管理员、登录会话、自助改密与重置、审计） | `onto-auth` + `onto-api` | 一期/二期/三期已实现：组织/角色/成员绑定/权限模式判定、角色继承（`inherits`，防环与删除清理）、用户与 PBKDF2 口令、平台管理员（`is_admin`，首用户自动管理员、末位保护）、登录会话令牌与列表/撤销、自助改密与管理员重置口令、审计日志、`ONTO_AUTH_REQUIRED` 强制鉴权（管理接口管理员专属）+ `/api/auth/*`；auth 42 + api 31 测试 + 55+45+64 步实测；条件权限/拒绝规则、资源级授权、OIDC/SSO、令牌刷新、限流锁定未做 |
 | 本体应用（问答、看板、场景推演） | 前端 + `onto-api` | 未开始（`onto-api` 已就绪，React 工作台尚未切换） |
 
 ```
@@ -21,7 +21,7 @@ onto/
     onto-core/         模型、结构校验、版本差异与影响面（含 ActionDef、FunctionDef）
     onto-store/        Backend trait + SQL 方言（SQLite/PostgreSQL/MySQL）+ NebulaGraph
     onto-exec/         动作表达式、函数库、幂等执行账本、审批（多级会签与超时升级）、补偿、批量执行
-    onto-auth/         组织、角色、成员与权限模式判定、用户、登录会话、审计（独立 SQLite）
+    onto-auth/         组织、角色（含继承）、成员、权限模式判定、用户、平台管理员、登录会话与口令管理、审计（独立 SQLite）
     onto-api/          axum REST（本体/实例/关系/动作/回执/审批/认证）+ 可执行入口
 ```
 
@@ -51,7 +51,7 @@ onto/
 
 ```bash
 cd onto
-cargo test --workspace                                   # core 19 + 文档 1、store 11、exec 27（7 阶段三 + 11 执行 + 9 表达式）、auth 36、api 26（6 基础 + 7 动作 + 6 auth + 7 auth_login）
+cargo test --workspace                                   # core 19 + 文档 1、store 11、exec 27（7 阶段三 + 11 执行 + 9 表达式）、auth 42、api 31（6 基础 + 7 动作 + 6 auth + 7 auth_login + 5 auth_governance）
 cargo clippy --workspace --all-targets
 cargo run -p onto-api                                    # 默认 127.0.0.1:8787，ONTO_DB=onto.db，ONTO_LEDGER=onto-exec.db，ONTO_AUTH_DB=onto-auth.db
 ```
@@ -73,13 +73,13 @@ cargo run -p onto-api                                    # 默认 127.0.0.1:8787
 
 ```bash
 cd onto
-cargo test --workspace        # core 19、store 11、exec 27、auth 36、api 26、文档 1（共 120）
+cargo test --workspace        # core 19、store 11、exec 27、auth 42、api 31、文档 1（共 131）
 ONTO_DB=onto.db ONTO_LEDGER=onto-exec.db ONTO_AUTH_DB=onto-auth.db cargo run -p onto-api
 ```
 
 接口清单、错误码与 35 步（阶段一）+ 31 步（阶段二）+ 29 步（阶段三）实测见 [`../docs/onto-exec.md`](../docs/onto-exec.md)，证据在 `../../evidence/onto-exec-flow.json`、`onto-exec-restart.json`、`onto-exec-stage2-flow.json`、`onto-exec-stage2-restart.json` 与 `onto-exec-p3-flow.json`、`onto-exec-p3-restart.json`。
 
-## 第五片：`onto-auth`（一期 + 二期）
+## 第五片：`onto-auth`（一期 + 二期 + 三期）
 
 组织、角色、成员、权限判定，以及用户、登录会话、审计日志，独立 SQLite（`ONTO_AUTH_DB`，默认 `onto-auth.db`），与对象存储、执行账本分库：
 
@@ -90,17 +90,21 @@ ONTO_DB=onto.db ONTO_LEDGER=onto-exec.db ONTO_AUTH_DB=onto-auth.db cargo run -p 
 - 用户与口令（二期）：`POST/GET /api/auth/users`，`id=usr_...`，邮箱归一唯一、`actor` 唯一；口令 8~128 字符，只存 PBKDF2-HMAC-SHA256（16 字节盐、10_000 次迭代）编码，响应不回传哈希
 - 会话（二期）：`POST /api/auth/login` 签发 64 位 hex 令牌并下发 `Set-Cookie: onto_session=...; Path=/; HttpOnly; SameSite=Lax; Max-Age=<ttl>`（默认 12h），库中只存令牌 SHA-256；`GET /api/auth/me` 接受 `Authorization: Bearer` 或 Cookie；`POST /api/auth/logout` 置 `revoked_at` 并清 Cookie（幂等）；过期/已撤销/不存在分别 401 `SESSION_EXPIRED`/`SESSION_REVOKED`/`INVALID_SESSION`
 - 审计（二期）：`GET /api/auth/audit?limit=&action=`，记录登录/登出与认证管理写操作（`auth.user.create`、`auth.org.*`、`auth.role.*`、`auth.member.*`），`actor` 取有效会话，无会话记 `anonymous`
-- 强制鉴权（二期）：`ONTO_AUTH_REQUIRED=1`（`true`/`yes` 同义）时业务写接口与认证管理接口必须带有效会话（业务 GET、`login`、`check`、`me`、`logout` 保持开放）；执行与审批的 `actor`/`approver` 留空取会话身份，显式填写但与登录身份不一致 → 403 `ACTOR_MISMATCH`；默认关闭时行为与一期一致
-- 统一错误码（新增二期）：400 `INVALID_EMAIL` / `INVALID_PASSWORD` / `INVALID_USER_NAME`，401 `AUTH_REQUIRED` / `INVALID_CREDENTIALS` / `INVALID_SESSION` / `SESSION_EXPIRED` / `SESSION_REVOKED`，403 `ACTOR_MISMATCH`，404 `USER_NOT_FOUND`，409 `EMAIL_EXISTS` / `ACTOR_TAKEN`，500 `AUTH_RNG_ERROR`
-- 二期不做：角色继承、条件权限、超级管理员/资源级管理权限、令牌刷新、多设备会话管理、密码修改/重置、限流与锁定、读接口审计
+- 角色继承（三期）：`Role.inherits` 指向同组织父角色（去重保序、须在本组织且合并后不得成环，否则 400 `ROLE_NOT_IN_ORG` / `ROLE_INHERITANCE_CYCLE`）；`check` 从成员绑定角色出发 BFS 展开继承闭包，`matched_roles` 只回报自身模式直接命中的来源角色；删角色同时清理成员绑定与其它角色 `inherits` 中的引用
+- 平台管理员（三期）：`User.is_admin`，首个创建的用户自动成为管理员；`PATCH /api/auth/users/{uid}` 改 `name`/`is_admin`，`GET /api/auth/users/{uid}` 读单个；把最后一个管理员降级 → 409 `LAST_ADMIN`
+- 口令与会话管理（三期）：`POST /api/auth/users/{uid}/password` 管理员重置口令并撤销该用户全部会话；`POST /api/auth/me/password` 自助改密（400 `INVALID_CURRENT_PASSWORD`）保留当前会话、撤销其它；`GET /api/auth/sessions?user_id=` 列表（含已撤销，非管理员查他人 403 `ADMIN_REQUIRED`）；`DELETE /api/auth/sessions/{sid}` 本人或管理员撤销（幂等，未知 404 `SESSION_NOT_FOUND`）
+- 旧库迁移（三期）：打开旧库时 `PRAGMA table_info` 检测并补 `roles.inherits`、`users.is_admin`；补 `is_admin` 且库中已有用户时把最早创建的用户提升为管理员
+- 强制鉴权（二期，三期收敛）：`ONTO_AUTH_REQUIRED=1`（`true`/`yes` 同义）时业务写接口与认证管理接口必须带有效会话；三期起认证管理接口（组织/角色/成员/用户管理、审计）仅平台管理员可用，非管理员 403 `ADMIN_REQUIRED`（库空时引导建首个管理员例外），`/me`、`/me/password`、`/logout`、`/sessions*` 仅需任意有效会话，`login`、`check`、业务 GET 保持开放；执行与审批的 `actor`/`approver` 留空取会话身份，显式填写但与登录身份不一致 → 403 `ACTOR_MISMATCH`；默认关闭时行为与一期一致
+- 统一错误码（三期新增）：400 `ROLE_INHERITANCE_CYCLE` / `INVALID_CURRENT_PASSWORD`，403 `ADMIN_REQUIRED`，404 `SESSION_NOT_FOUND`，409 `LAST_ADMIN`；二期错误码见下：400 `INVALID_EMAIL` / `INVALID_PASSWORD` / `INVALID_USER_NAME`，401 `AUTH_REQUIRED` / `INVALID_CREDENTIALS` / `INVALID_SESSION` / `SESSION_EXPIRED` / `SESSION_REVOKED`，403 `ACTOR_MISMATCH`，404 `USER_NOT_FOUND`，409 `EMAIL_EXISTS` / `ACTOR_TAKEN`，500 `AUTH_RNG_ERROR`
+- 三期不做：条件权限与拒绝规则、资源级/对象级授权、跨组织继承、成员/用户删除与停用、口令复杂度与过期策略、令牌刷新与滑动过期、登录限流与锁定、OIDC/SSO、审计归档与防篡改、按权限点校验业务动作、审批人按角色动态解析
 
 ```bash
 cd onto
-cargo test --workspace        # auth 36：核心单测；api 26（6 基础 + 7 动作 + 6 auth + 7 auth_login）
+cargo test --workspace        # auth 42：核心单测 + auth 19 + session 11 + governance 6；api 31（6 基础 + 7 动作 + 6 auth + 7 auth_login + 5 auth_governance）
 ONTO_AUTH_REQUIRED=1 ONTO_SESSION_TTL=43200 ONTO_AUTH_DB=onto-auth.db cargo run -p onto-api
 ```
 
-接口清单、权限模型、错误码、55 步一期实测、45 步二期实测与重启核对见 [`../docs/onto-auth.md`](../docs/onto-auth.md)，证据在 `../../evidence/onto-auth-flow.json`、`onto-auth-restart.json`、`onto-auth-p2-flow.json`、`onto-auth-p2-restart.json` 与 `onto-auth-p1-regression.json`。
+接口清单、权限模型、错误码、55 步一期实测、45 步二期实测、64 步三期实测与重启核对见 [`../docs/onto-auth.md`](../docs/onto-auth.md)，证据在 `../../evidence/onto-auth-flow.json`、`onto-auth-restart.json`、`onto-auth-p2-flow.json`、`onto-auth-p2-restart.json`、`onto-auth-p1-regression.json`、`onto-auth-p2-compat.json`、`onto-auth-p3-flow.json`、`onto-auth-p3-restart.json`。
 
 ## 与 rust-anything 的分工
 
